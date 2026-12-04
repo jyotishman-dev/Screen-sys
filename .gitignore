@@ -1,24 +1,20 @@
 # dependencies
 node_modules/
-.pnp
-.pnp.js
+/.pnp
+.pnp.*
 
-# build outputs
-dist/
-build/
-.next/
-out/
+# next.js
+/.next/
+/out/
+/build
 
-# turbo
-.turbo/
+# prisma generated client
+/src/generated/
 
-# env
+# env files
 .env
 .env.local
 .env.*.local
-
-# prisma
-packages/db/generated/
 
 # logs
 *.log
@@ -30,6 +26,10 @@ bun-debug.log*
 .vscode/*
 !.vscode/extensions.json
 Thumbs.db
+*.pem
 
 # misc
 *.tsbuildinfo
+next-env.d.ts
+.vercel
+.turbo/

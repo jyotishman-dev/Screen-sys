@@ -1,0 +1,84 @@
+// Prisma schema for the screen-recorder app.
+// The generated client lands in src/generated/prisma and is used via
+// src/lib/db.ts by the Next.js route handlers.
+
+generator client {
+  provider     = "prisma-client"
+  output       = "../src/generated/prisma"
+  runtime      = "nodejs"
+  moduleFormat = "esm"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+/// An anonymous browser profile. `id` is the client-generated UUID kept in
+/// localStorage under `screensy_device_id` (see src/lib/device-id.ts).
+model Device {
+  id         String   @id
+  userAgent  String?
+  createdAt  DateTime @default(now())
+  lastSeenAt DateTime @updatedAt
+
+  recordings    Recording[]
+  trialAttempts TrialAttempt[]
+}
+
+/// Curated background images, served from public/wallpapers/.
+model Wallpaper {
+  id        String   @id @default(cuid())
+  name      String
+  url       String
+  isDefault Boolean  @default(false)
+  createdAt DateTime @default(now())
+
+  recordings Recording[]
+}
+
+/// Metadata about one finished recording. The video itself never leaves the
+/// browser — only these details are stored.
+model Recording {
+  id       String @id @default(cuid())
+  deviceId String
+  device   Device @relation(fields: [deviceId], references: [id], onDelete: Cascade)
+
+  /// Recorded length in seconds, excluding paused time.
+  durationSeconds Int
+  /// Total time spent paused, in seconds.
+  pausedSeconds   Int @default(0)
+
+  wallpaperId String?
+  wallpaper   Wallpaper? @relation(fields: [wallpaperId], references: [id], onDelete: SetNull)
+
+  /// "mp4" | "webm"
+  format    String
+  mimeType  String?
+  sizeBytes Int
+  width     Int
+  height    Int
+
+  includeWebcam Boolean
+  includeMic    Boolean
+  /// Face-cam frame {width, height, borderRadius, x, y} as canvas fractions;
+  /// null when the webcam wasn't used.
+  faceFrame     Json?
+  /// Screen crop {top, bottom, left, right} as fractions.
+  crop          Json
+
+  userAgent String?
+  createdAt DateTime @default(now())
+
+  @@index([deviceId])
+  @@index([createdAt])
+}
+
+/// One recording started from a device (counted for usage stats).
+model TrialAttempt {
+  id        String   @id @default(cuid())
+  deviceId  String
+  device    Device   @relation(fields: [deviceId], references: [id], onDelete: Cascade)
+  createdAt DateTime @default(now())
+
+  @@index([deviceId])
+}
