@@ -1,27 +1,32 @@
 "use client";
 
 import { RotateCcw } from "lucide-react";
-import { useState } from "react";
 
-import { DEFAULT_FACE_FRAME, type FaceFrame } from "@/lib/recording/face-frame";
+import { DEFAULT_FACE_FRAME, scaleFaceFrame, type FaceFrame } from "@/lib/recording/face-frame";
+import { FACE_LABEL_MAX_LENGTH } from "@/lib/recording/layouts";
 
-// Width / height / corner-rounding controls for the face-cam overlay.
-// Every change lands on the live preview canvas immediately (the
-// compositor redraws from the same FaceFrame). Moving the frame around is
-// a separate interaction — tap it on the preview above and use the arrow
-// buttons that appear (see FaceFrameTapOverlay) — not handled here.
-//
-// Width/height are free-typed numbers rather than sliders — face-frame.ts
-// only clamps them against a degenerate (zero/negative/bigger-than-canvas)
-// frame, not toward some "normal" range, so any reasonable size can be
-// typed directly instead of hunting for it along a fixed slider track.
+// Size / corner-rounding controls for the face-cam overlay. Moving it and
+// changing its width or height on their own happen directly on the
+// preview (see FaceFrameEditor), so there are no numeric width/height
+// fields here — just a proportional size slider as a quick alternative to
+// dragging a corner, the corner rounding, and an optional name label
+// (a little pill drawn on the bottom of the face cam, like a lower-third —
+// e.g. "Jane Doe · @jane"; leave it empty for none).
+
+const SIZE_MIN = 0.04;
+const SIZE_MAX = 0.6;
+
 export function FaceFrameControls({
   faceFrame,
   onFaceFrameChange,
+  faceLabel,
+  onFaceLabelChange,
   disabled = false,
 }: {
   faceFrame: FaceFrame;
   onFaceFrameChange: (frame: FaceFrame) => void;
+  faceLabel: string;
+  onFaceLabelChange: (label: string) => void;
   disabled?: boolean;
 }) {
   return (
@@ -41,21 +46,22 @@ export function FaceFrameControls({
       {disabled && <p className="text-xs text-muted-foreground">Turn the face cam on to customize it.</p>}
 
       <div className={disabled ? "pointer-events-none space-y-4 opacity-50" : "space-y-4"}>
-        <div className="flex flex-wrap gap-x-6 gap-y-3">
-          <FramePercentInput
-            label="Width"
-            value={faceFrame.width}
-            onChange={(width) => onFaceFrameChange({ ...faceFrame, width })}
+        <label className="flex items-center gap-3 text-sm">
+          <span className="w-16 shrink-0 text-muted-foreground">Size</span>
+          <input
+            type="range"
+            min={SIZE_MIN}
+            max={SIZE_MAX}
+            step={0.005}
+            value={Math.min(SIZE_MAX, Math.max(SIZE_MIN, faceFrame.width))}
+            onChange={(e) => onFaceFrameChange(scaleFaceFrame(faceFrame, Number(e.target.value) / faceFrame.width))}
+            className="flex-1 accent-primary"
+            aria-label="Face cam frame size"
           />
-          <FramePercentInput
-            label="Height"
-            value={faceFrame.height}
-            onChange={(height) => onFaceFrameChange({ ...faceFrame, height })}
-          />
-        </div>
+        </label>
 
         <label className="flex items-center gap-3 text-sm">
-          <span className="w-14 shrink-0 text-muted-foreground">Corners</span>
+          <span className="w-16 shrink-0 text-muted-foreground">Corners</span>
           <input
             type="range"
             min={0}
@@ -66,74 +72,26 @@ export function FaceFrameControls({
             className="flex-1 accent-primary"
             aria-label="Face cam frame corner rounding"
           />
-          <span className="w-10 shrink-0 text-right font-mono text-xs text-muted-foreground">
-            {Math.round(faceFrame.borderRadius * 100)}%
-          </span>
+        </label>
+
+        <label className="flex items-center gap-3 text-sm">
+          <span className="w-16 shrink-0 text-muted-foreground">Label</span>
+          <input
+            type="text"
+            value={faceLabel}
+            onChange={(e) => onFaceLabelChange(e.target.value)}
+            maxLength={FACE_LABEL_MAX_LENGTH}
+            placeholder="Optional — e.g. your name or @handle"
+            className="min-w-0 flex-1 rounded-md border border-border bg-background px-2 py-1.5 text-sm placeholder:text-muted-foreground/70"
+            aria-label="Name label shown on the face cam (optional)"
+          />
         </label>
 
         <p className="text-xs text-muted-foreground">
-          To move it, tap the frame on the preview above and use the arrows that appear.
+          Hover the frame on the preview to edit it: drag to move, pull an edge to change its width or height, or
+          pull a corner (or scroll) to scale it.
         </p>
       </div>
     </div>
-  );
-}
-
-/** A free-typed number field for a width/height fraction, shown and
- * entered as a percentage of the canvas. Kept as its own local text state
- * (rather than deriving straight from the numeric prop) so a value being
- * mid-typed — an empty field, a trailing "." — doesn't get stomped by a
- * re-render before the user's finished.
- *
- * Resyncing to the canonical (possibly clamped) value when it changes
- * from outside — the Reset button — is done during render rather than in
- * an effect: React's own "adjusting state when a prop changes" pattern,
- * comparing against a `lastValue` snapshotted from the previous render.
- * It's skipped while the field is focused, so live typing (which flows
- * straight through to the prop on every valid keystroke) doesn't fight
- * itself; blurring resyncs explicitly instead. */
-function FramePercentInput({
-  label,
-  value,
-  onChange,
-}: {
-  label: string;
-  value: number;
-  onChange: (value: number) => void;
-}) {
-  const [text, setText] = useState(() => String(Math.round(value * 100)));
-  const [lastValue, setLastValue] = useState(value);
-  const [focused, setFocused] = useState(false);
-
-  if (value !== lastValue && !focused) {
-    setLastValue(value);
-    setText(String(Math.round(value * 100)));
-  }
-
-  function handleChange(raw: string) {
-    setText(raw);
-    const parsed = Number(raw);
-    if (raw.trim() !== "" && Number.isFinite(parsed)) onChange(parsed / 100);
-  }
-
-  return (
-    <label className="flex items-center gap-2 text-sm">
-      <span className="text-muted-foreground">{label}</span>
-      <input
-        type="number"
-        inputMode="decimal"
-        value={text}
-        onFocus={() => setFocused(true)}
-        onChange={(e) => handleChange(e.target.value)}
-        onBlur={() => {
-          setFocused(false);
-          setText(String(Math.round(value * 100)));
-          setLastValue(value);
-        }}
-        className="w-20 rounded-md border border-border bg-background px-2 py-1.5 text-right tabular-nums"
-        aria-label={`Face cam frame ${label.toLowerCase()}, percent of canvas`}
-      />
-      <span className="text-muted-foreground">%</span>
-    </label>
   );
 }

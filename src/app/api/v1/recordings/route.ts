@@ -15,7 +15,7 @@ export async function POST(request: Request) {
   if (!parsed.success) {
     return jsonError(parsed.error.issues[0]?.message ?? "Invalid body", 400);
   }
-  const { deviceId, wallpaperId, faceFrame, ...data } = parsed.data;
+  const { deviceId, faceFrame, background, ...data } = parsed.data;
   const userAgent = userAgentOf(request);
 
   const recording = await prisma.$transaction(async (tx) => {
@@ -25,17 +25,12 @@ export async function POST(request: Request) {
       update: { userAgent },
     });
 
-    // An unknown wallpaper id is stored as null rather than rejecting the row.
-    const wallpaper = wallpaperId
-      ? await tx.wallpaper.findUnique({ where: { id: wallpaperId }, select: { id: true } })
-      : null;
-
     return tx.recording.create({
       data: {
         ...data,
         deviceId,
-        wallpaperId: wallpaper?.id ?? null,
         faceFrame: faceFrame ?? undefined,
+        background: background ?? undefined,
         userAgent,
       },
       select: { id: true },

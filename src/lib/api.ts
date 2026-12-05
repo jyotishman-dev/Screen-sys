@@ -29,18 +29,6 @@ async function request<T>(path: string, options: { method?: string; body?: unkno
   return data as T;
 }
 
-export interface Wallpaper {
-  id: string;
-  name: string;
-  url: string;
-  isDefault: boolean;
-  createdAt: string;
-}
-
-export const wallpapersApi = {
-  list: () => request<{ wallpapers: Wallpaper[] }>("/api/v1/wallpapers"),
-};
-
 export type { CreateRecordingInput };
 
 /** Recording metadata, linked to the anonymous device (see lib/device-id.ts). */
@@ -56,4 +44,9 @@ export const tryApi = {
 
   /** How many trial attempts this device has logged. */
   status: (deviceId: string) => request<{ count: number }>(`/api/v1/try/status?deviceId=${encodeURIComponent(deviceId)}`),
+};
+
+/** Public, aggregate-only numbers (see src/app/api/v1/stats). */
+export const statsApi = {
+  get: () => request<{ totalRecordings: number }>("/api/v1/stats"),
 };

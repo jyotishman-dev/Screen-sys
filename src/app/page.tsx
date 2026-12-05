@@ -1,13 +1,14 @@
 "use client";
 
-import { Download, RotateCcw, Undo2 } from "lucide-react";
+import { Download, RotateCcw } from "lucide-react";
 import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
 
 import { CapturePreview } from "@/components/recording/capture-preview";
-import { CaptureSetupPanel } from "@/components/recording/capture-setup-panel";
-import { CropControls } from "@/components/recording/crop-controls";
+import { CustomizePanel } from "@/components/recording/customize-panel";
+import { LayoutPicker } from "@/components/recording/layout-picker";
 import { RecordingControls } from "@/components/recording/recording-controls";
+import { RecordingsBadge } from "@/components/recordings-badge";
 import { Alert } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { recordingsApi } from "@/lib/api";
@@ -50,47 +51,7 @@ export default function Home() {
   const videoUrlRef = useRef<string | null>(null);
   const [videoUrl, setVideoUrl] = useState<string | null>(null);
 
-  const {
-    stage,
-    wallpapers,
-    wallpapersLoading,
-    selectedWallpaperId,
-    setSelectedWallpaperId,
-    includeWebcam,
-    setIncludeWebcam,
-    includeMic,
-    setIncludeMic,
-    camOn,
-    micOn,
-    camAvailable,
-    micAvailable,
-    toggleCam,
-    toggleMic,
-    cropTop,
-    setCropTop,
-    cropBottom,
-    setCropBottom,
-    cropLeft,
-    setCropLeft,
-    cropRight,
-    setCropRight,
-    faceFrame,
-    setFaceFrame,
-    countdown,
-    elapsedSeconds,
-    error,
-    recordingBlob,
-    canvasRef,
-    screenVideoRef,
-    webcamVideoRef,
-    handleStartSetup,
-    handleBeginCountdown,
-    handleCancelLive,
-    handlePause,
-    handleResume,
-    handleStop,
-    resetToSetup,
-  } = useScreenRecording({
+  const rec = useScreenRecording({
     // Downloads the instant a recording is ready, timestamp-named — no
     // title prompt, no extra click. Then logs the recording's metadata
     // against this device (fire-and-forget, never able to block or delay
@@ -104,7 +65,8 @@ export default function Home() {
           deviceId: getDeviceId(),
           durationSeconds: summary.durationSeconds,
           pausedSeconds: summary.pausedSeconds,
-          wallpaperId: summary.wallpaperId,
+          background: summary.background,
+          screenScale: summary.screenScale,
           format: summary.fileExtension,
           mimeType: summary.mimeType || null,
           sizeBytes: summary.sizeBytes,
@@ -130,6 +92,22 @@ export default function Home() {
     };
   }, []);
 
+  const {
+    stage,
+    faceFrame,
+    setFaceFrame,
+    camOn,
+    camAvailable,
+    deviceStatus,
+    countdown,
+    error,
+    recordingBlob,
+    canvasRef,
+    screenVideoRef,
+    webcamVideoRef,
+    resetToSetup,
+  } = rec;
+
   function handleDownloadAgain() {
     if (!recordingBlob || !downloadedFilename) return;
     downloadBlob(recordingBlob, downloadedFilename);
@@ -143,11 +121,22 @@ export default function Home() {
     setDownloadedFilename(null);
   }
 
+  const customizing = stage === "setup" || stage === "live";
+  const recordingNow = stage === "recording" || stage === "paused";
+  // The frame editor shows wherever the face cam will be drawn — including
+  // while the permission prompt is still open, so the frame can be placed
+  // straight away. Its stand-in fill shows until the camera is actually live.
+  const showFaceFrame = camOn && (camAvailable || deviceStatus === "requesting");
+  const cameraLive = camAvailable && deviceStatus === "ready";
+
   return (
-    <main className="mx-auto flex w-full max-w-3xl flex-1 flex-col gap-6 p-4 sm:p-6">
-      <Link href="/" className="font-heading text-lg font-semibold tracking-tight">
-        {PRODUCT_NAME}
-      </Link>
+    <main className="mx-auto flex w-full max-w-7xl flex-1 flex-col gap-6 p-4 sm:p-6">
+      <header className="flex items-center justify-between gap-4">
+        <Link href="/" className="font-heading text-lg font-semibold tracking-tight">
+          {PRODUCT_NAME}
+        </Link>
+        <RecordingsBadge />
+      </header>
 
       {stage === "setup" && (
         <div className="space-y-1">
@@ -155,8 +144,8 @@ export default function Home() {
             Record beautiful videos, right in your browser.
           </h1>
           <p className="text-sm text-muted-foreground">
-            Pick a wallpaper, share your screen, hit record — your video downloads straight to your computer.
-            No sign-up, nothing ever uploaded.
+            Set up your scene, share your screen, hit record — your video downloads straight to your computer. No
+            sign-up, nothing ever uploaded.
           </p>
         </div>
       )}
@@ -168,95 +157,91 @@ export default function Home() {
       <video ref={screenVideoRef} muted playsInline style={{ position: "absolute", width: 1, height: 1, opacity: 0, pointerEvents: "none" }} />
       <video ref={webcamVideoRef} muted playsInline style={{ position: "absolute", width: 1, height: 1, opacity: 0, pointerEvents: "none" }} />
 
-      {/* Also the setup-stage preview: nothing is shared or captured yet
-          (camera/screen permission is only asked for once "Choose what
-          to share" below is clicked), so the compositor just draws the
-          chosen wallpaper and a placeholder for the screen — tap the
-          face-frame outline right here to nudge it around before you
-          share (see FaceFrameTapOverlay). */}
-      <CapturePreview
-        canvasRef={canvasRef}
-        countdown={countdown}
-        showCountdown={stage === "countdown"}
-        hidden={false}
-        playbackUrl={stage === "stopped" ? videoUrl : null}
-        faceFrame={includeWebcam ? faceFrame : undefined}
-        onFaceFrameChange={stage === "setup" || stage === "live" ? setFaceFrame : undefined}
-      />
-
-      {stage === "setup" && (
-        <CaptureSetupPanel
-          wallpapers={wallpapers}
-          wallpapersLoading={wallpapersLoading}
-          selectedWallpaperId={selectedWallpaperId}
-          onSelectWallpaper={setSelectedWallpaperId}
-          faceFrame={faceFrame}
-          onFaceFrameChange={setFaceFrame}
-          includeWebcam={includeWebcam}
-          onIncludeWebcamChange={setIncludeWebcam}
-          includeMic={includeMic}
-          onIncludeMicChange={setIncludeMic}
-          onStartSetup={() => void handleStartSetup()}
-        />
-      )}
-
-      {stage === "live" && (
-        <>
-          <CropControls
-            cropTop={cropTop}
-            onCropTopChange={setCropTop}
-            cropBottom={cropBottom}
-            onCropBottomChange={setCropBottom}
-            cropLeft={cropLeft}
-            onCropLeftChange={setCropLeft}
-            cropRight={cropRight}
-            onCropRightChange={setCropRight}
+      {/* Side by side on wide screens: the preview stays pinned on the left
+          while the settings scroll on the right, so every tweak is visible
+          as you make it. Stacked on smaller screens. */}
+      <div
+        className={`grid gap-6 ${
+          stage === "stopped" ? "mx-auto w-full max-w-4xl" : "lg:grid-cols-[minmax(0,1fr)_24rem] lg:items-start xl:grid-cols-[minmax(0,1fr)_26rem]"
+        }`}
+      >
+        <div className="space-y-4 lg:sticky lg:top-6">
+          {/* Before a screen is shared, this is the setup preview: the
+              background, your live face cam (camera + mic are requested on
+              page load) and a placeholder for the screen. Hover the face
+              frame to move/resize it (see FaceFrameEditor). */}
+          <CapturePreview
+            canvasRef={canvasRef}
+            countdown={countdown}
+            showCountdown={stage === "countdown"}
+            hidden={false}
+            playbackUrl={stage === "stopped" ? videoUrl : null}
+            faceFrame={showFaceFrame ? faceFrame : undefined}
+            onFaceFrameChange={customizing ? setFaceFrame : undefined}
+            faceFramePlaceholder={!cameraLive}
           />
-          <Button type="button" variant="ghost" size="sm" onClick={handleCancelLive} className="w-fit">
-            <Undo2 className="h-4 w-4" />
-            Try again / choose a different wallpaper
-          </Button>
-        </>
-      )}
 
-      {(stage === "live" || stage === "recording" || stage === "paused") && (
-        <RecordingControls
-          stage={stage}
-          elapsedSeconds={elapsedSeconds}
-          camAvailable={camAvailable}
-          camOn={camOn}
-          onToggleCam={toggleCam}
-          micAvailable={micAvailable}
-          micOn={micOn}
-          onToggleMic={toggleMic}
-          onPause={handlePause}
-          onResume={handleResume}
-          onStop={() => void handleStop()}
-          onBeginCountdown={handleBeginCountdown}
-        />
-      )}
+          {(customizing || recordingNow) && (
+            <RecordingControls
+              stage={stage}
+              elapsedSeconds={rec.elapsedSeconds}
+              deviceStatus={deviceStatus}
+              onRequestDevices={() => void rec.requestDevices()}
+              camAvailable={camAvailable}
+              camOn={camOn}
+              onToggleCam={rec.toggleCam}
+              micAvailable={rec.micAvailable}
+              micOn={rec.micOn}
+              micStream={rec.micStream}
+              onToggleMic={rec.toggleMic}
+              onShareScreen={() => void rec.handleShareScreen()}
+              onCancelLive={rec.handleCancelLive}
+              onPause={rec.handlePause}
+              onResume={rec.handleResume}
+              onStop={() => void rec.handleStop()}
+              onBeginCountdown={rec.handleBeginCountdown}
+            />
+          )}
 
-      {stage === "stopped" && recordingBlob && (
-        <div className="space-y-4 rounded-[1.75rem] border border-border bg-card p-6">
-          <h2 className="font-heading text-lg font-semibold tracking-tight">Recording finished</h2>
+          {stage === "stopped" && recordingBlob && (
+            <div className="space-y-4 rounded-[1.75rem] border border-border bg-card p-6">
+              <h2 className="font-heading text-lg font-semibold tracking-tight">Recording finished</h2>
 
-          {downloadedFilename && <Alert variant="success">Downloaded as {downloadedFilename}</Alert>}
+              {downloadedFilename && <Alert variant="success">Downloaded as {downloadedFilename}</Alert>}
 
-          <div className="flex flex-col gap-3 sm:flex-row">
-            <Button type="button" onClick={handleDownloadAgain} className="w-full sm:w-auto">
-              <Download className="h-4 w-4" />
-              Download again
-            </Button>
-            <Button type="button" variant="ghost" onClick={handleDiscard} className="w-full sm:w-auto">
-              <RotateCcw className="h-4 w-4" />
-              Discard & record another
-            </Button>
-          </div>
-          <p className="text-xs text-muted-foreground">
-            The video file only downloads to your computer — it&apos;s never uploaded anywhere.
-          </p>
+              <div className="flex flex-col gap-3 sm:flex-row">
+                <Button type="button" onClick={handleDownloadAgain} className="w-full sm:w-auto">
+                  <Download className="h-4 w-4" />
+                  Download again
+                </Button>
+                <Button type="button" variant="ghost" onClick={handleDiscard} className="w-full sm:w-auto">
+                  <RotateCcw className="h-4 w-4" />
+                  Discard & record another
+                </Button>
+              </div>
+              <p className="text-xs text-muted-foreground">
+                The video file only downloads to your computer — it&apos;s never uploaded anywhere.
+              </p>
+            </div>
+          )}
         </div>
-      )}
+
+        {customizing && <CustomizePanel rec={rec} />}
+
+        {(recordingNow || stage === "countdown") && (
+          <div className="space-y-2 rounded-[1.75rem] border border-border bg-card p-4">
+            <p className="text-sm font-medium">Switch layout</p>
+            <p className="text-xs text-muted-foreground">Changes apply to the recording instantly.</p>
+            <LayoutPicker
+              screenPlacement={rec.screenPlacement}
+              faceFrame={faceFrame}
+              camOn={camOn}
+              onApply={rec.applyLayout}
+              compact
+            />
+          </div>
+        )}
+      </div>
     </main>
   );
 }

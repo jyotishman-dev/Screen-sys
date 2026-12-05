@@ -25,7 +25,9 @@ model Device {
   trialAttempts TrialAttempt[]
 }
 
-/// Curated background images, served from public/wallpapers/.
+/// Legacy: backgrounds used to be fetched from here. They're now defined
+/// client-side (src/lib/recording/background.ts); kept so older
+/// Recording.wallpaperId rows still resolve.
 model Wallpaper {
   id        String   @id @default(cuid())
   name      String
@@ -48,8 +50,14 @@ model Recording {
   /// Total time spent paused, in seconds.
   pausedSeconds   Int @default(0)
 
+  /// Legacy: set only on rows recorded before backgrounds moved client-side.
   wallpaperId String?
   wallpaper   Wallpaper? @relation(fields: [wallpaperId], references: [id], onDelete: SetNull)
+  /// Background behind the screen ({type: "none"} | {type: "solid", color}
+  /// | {type: "gradient", colors, angle}) — see src/lib/recording/background.ts.
+  background  Json?
+  /// Fraction of the canvas the screen share filled (1 = full-bleed).
+  screenScale Float?
 
   /// "mp4" | "webm"
   format    String

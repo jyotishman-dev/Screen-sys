@@ -1,30 +1,36 @@
 "use client";
 
-// Shared mechanics behind both /record and /try — wallpaper fetch/
-// selection, screen+face-cam capture, compositor wiring, cam/mic toggles,
-// crop state, countdown, pause/resume/stop, and wall-clock duration
-// tracking. The two pages differ only in what happens before a recording
-// is allowed to start (record: nothing; try: a one-trial-per-device gate)
-// and after it stops (record: save-to-account; try: watch-only) — both
-// handled via the options below and the returned `recordingBlob` /
+// Shared mechanics behind the recorder page (and the unrouted _try page) —
+// scene setup (background, layout/screen placement, face frame + label,
+// all client-side), camera/mic + screen capture, compositor wiring,
+// cam/mic toggles, crop state, countdown, pause/resume/stop, and
+// wall-clock duration tracking. Pages differ only in what happens before
+// a recording is allowed to start and after it stops — both handled via
+// the options below and the returned `recordingBlob` /
 // `finalDurationSeconds`, letting each page own its own "stopped" UI.
 //
 // The compositor is created once, on mount, and lives for the whole
-// session rather than being built when the screen share starts. That's
-// what makes the setup-stage preview possible: with no screen or webcam
-// video attached it draws the chosen wallpaper, a "your screen goes
-// here" placeholder, and (via the tap-to-adjust overlay, not a real
-// video feed) an outline of where the face cam will sit — so the
-// wallpaper and face-frame choices can be seen before committing to
-// anything. Neither the camera nor the screen is ever requested until
-// "Choose what to share" is clicked; startCapture asks for both together
-// and attaches the real videos to the already-running compositor.
+// session. Camera + mic are requested straight away too (see capture.ts),
+// so during setup the preview shows the chosen background, the user's
+// live face cam in its frame, and a "your screen goes here" placeholder.
+// The screen itself can only be requested from a click (browsers require
+// a user gesture for getDisplayMedia) — "Share screen" attaches it to the
+// already-running compositor. Camera + mic stay live between recordings;
+// only the screen share is released when a recording ends.
 
 import { useEffect, useRef, useState } from "react";
 
-import { wallpapersApi, type Wallpaper } from "@/lib/api";
-import { startCapture, stopStream, type CaptureStreams } from "@/lib/recording/capture";
-import { Compositor } from "@/lib/recording/compositor";
+import {
+  clampBlur,
+  DEFAULT_BACKGROUND,
+  loadBackground,
+  loadBackgroundBlur,
+  saveBackground,
+  saveBackgroundBlur,
+  type Background,
+} from "@/lib/recording/background";
+import { devicesSupported, getCameraAndMic, startScreenShare, stopStream } from "@/lib/recording/capture";
+import { Compositor, type ScreenCrop } from "@/lib/recording/compositor";
 import {
   clampFaceFramePosition,
   DEFAULT_FACE_FRAME,
@@ -32,8 +38,19 @@ import {
   saveFaceFrame,
   type FaceFrame,
 } from "@/lib/recording/face-frame";
+import { getImageUrl } from "@/lib/recording/image-store";
+import {
+  clampScreenPlacement,
+  DEFAULT_SCREEN_PLACEMENT,
+  FACE_LABEL_MAX_LENGTH,
+  loadFaceLabel,
+  loadScreenPlacement,
+  saveFaceLabel,
+  saveScreenPlacement,
+  type LayoutPreset,
+  type ScreenPlacement,
+} from "@/lib/recording/layouts";
 import { createRecorder, type RecorderHandle } from "@/lib/recording/recorder";
-import type { ScreenCrop } from "@/lib/recording/compositor";
 
 // Internal render resolution for the composited canvas — fixed regardless
 // of the actual screen resolution being shared (see compositor.ts). 16:9
@@ -43,6 +60,10 @@ export const CANVAS_HEIGHT = 1080;
 export const CANVAS_ASPECT = `${CANVAS_WIDTH}/${CANVAS_HEIGHT}`;
 
 export type Stage = "setup" | "live" | "countdown" | "recording" | "paused" | "stopped";
+
+/** Camera/mic permission state. "requesting" covers the browser prompt
+ * being open; "blocked" means neither device could be opened. */
+export type DeviceStatus = "requesting" | "ready" | "blocked" | "unsupported";
 
 /** Everything known about a finished recording, handed to `onStopped`. */
 export interface RecordingSummary {
@@ -54,7 +75,10 @@ export interface RecordingSummary {
   sizeBytes: number;
   width: number;
   height: number;
-  wallpaperId: string | null;
+  background: Background;
+  /** Fraction of the canvas the screen share filled (1 with no
+   * background, 0 for a camera-only layout). */
+  screenScale: number;
   /** True if the camera was on at any point while recording. */
   usedWebcam: boolean;
   /** True if the mic was on at any point while recording. */
@@ -70,14 +94,12 @@ export interface UseScreenRecordingOptions {
   /** Called once when that cap is actually hit, right before stopping. */
   onCapReached?: () => void;
   /** Awaited right before the recorder actually starts (post-countdown).
-   * Return false to abort — the hook tears the capture down itself and
+   * Return false to abort — the hook releases the screen share itself and
    * calls onRecordingBlocked, so callers don't have to duplicate that. */
   onBeforeRecordingStart?: () => Promise<boolean>;
   onRecordingBlocked?: () => void;
   /** Called once a finished recording's blob is ready (right when
-   * `recordingBlob`/`finalDurationSeconds` are set) — for callers that
-   * need to react immediately (e.g. building an object URL for
-   * playback) without deriving it via an effect watching recordingBlob. */
+   * `recordingBlob`/`finalDurationSeconds` are set). */
   onStopped?: (blob: Blob, summary: RecordingSummary) => void;
 }
 
@@ -85,15 +107,20 @@ export function useScreenRecording(options: UseScreenRecordingOptions = {}) {
   const { maxSeconds, onCapReached, onBeforeRecordingStart, onRecordingBlocked, onStopped } = options;
 
   const [stage, setStage] = useState<Stage>("setup");
-  const [wallpapers, setWallpapers] = useState<Wallpaper[]>([]);
-  const [wallpapersLoading, setWallpapersLoading] = useState(true);
-  const [selectedWallpaperId, setSelectedWallpaperId] = useState<string | null>(null);
-  const [includeWebcam, setIncludeWebcam] = useState(true);
-  const [includeMic, setIncludeMic] = useState(true);
+  // Scene settings — all restored from localStorage on mount.
+  const [background, setBackgroundState] = useState<Background>(DEFAULT_BACKGROUND);
+  const [backgroundBlur, setBackgroundBlurState] = useState(0);
+  const [screenPlacement, setScreenPlacementState] = useState<ScreenPlacement>(DEFAULT_SCREEN_PLACEMENT);
+  const [faceFrame, setFaceFrameState] = useState<FaceFrame>(DEFAULT_FACE_FRAME);
+  const [faceLabel, setFaceLabelState] = useState("");
+  // Devices.
+  const [deviceStatus, setDeviceStatus] = useState<DeviceStatus>("requesting");
   const [camOn, setCamOn] = useState(true);
   const [micOn, setMicOn] = useState(true);
-  const [camAvailable, setCamAvailable] = useState(true);
-  const [micAvailable, setMicAvailable] = useState(true);
+  const [camAvailable, setCamAvailable] = useState(false);
+  const [micAvailable, setMicAvailable] = useState(false);
+  /** Exposed for the mic level meter. */
+  const [micStream, setMicStream] = useState<MediaStream | null>(null);
   // How much of each edge of the raw screen-share to cut off — for
   // trimming out a browser tab bar or OS taskbar, which we can't reliably
   // detect automatically. Fractions of the video, 0–0.3 (30%).
@@ -101,10 +128,6 @@ export function useScreenRecording(options: UseScreenRecordingOptions = {}) {
   const [cropBottom, setCropBottom] = useState(0);
   const [cropLeft, setCropLeft] = useState(0);
   const [cropRight, setCropRight] = useState(0);
-  // Width/height/corner-rounding/position of the face-cam overlay,
-  // restored from localStorage on mount (see face-frame.ts) — applies to
-  // the setup preview and to the recorded output alike.
-  const [faceFrame, setFaceFrameState] = useState<FaceFrame>(DEFAULT_FACE_FRAME);
   const [countdown, setCountdown] = useState(3);
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
   const [error, setError] = useState<string | null>(null);
@@ -117,25 +140,32 @@ export function useScreenRecording(options: UseScreenRecordingOptions = {}) {
   const webcamVideoRef = useRef<HTMLVideoElement>(null);
   const compositorRef = useRef<Compositor | null>(null);
   const recorderRef = useRef<RecorderHandle | null>(null);
-  const streamsRef = useRef<CaptureStreams | null>(null);
+  const screenStreamRef = useRef<MediaStream | null>(null);
+  const webcamStreamRef = useRef<MediaStream | null>(null);
+  const micStreamRef = useRef<MediaStream | null>(null);
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const stoppingRef = useRef(false);
+  // Guards async device requests against unmount (and React StrictMode's
+  // dev-only mount → unmount → mount) and against overlapping requests:
+  // a result that arrives for a stale request is stopped, not attached.
+  const mountedRef = useRef(false);
+  const deviceRequestRef = useRef(0);
   // Wall-clock bookkeeping for the *saved* duration — deliberately not
   // derived from the elapsedSeconds display counter above, since that's
   // driven by a plain setInterval and is itself subject to background-tab
-  // throttling (see compositor.ts). Date.now() isn't affected by that, so
-  // it stays accurate even if the displayed timer visibly lags.
+  // throttling (see compositor.ts). Date.now() isn't affected by that.
   const recordStartRef = useRef<number | null>(null);
   const pausedMsRef = useRef(0);
   const pauseStartedRef = useRef<number | null>(null);
   // Whether cam/mic were on at any point during the current recording.
   const usedWebcamRef = useRef(false);
   const usedMicRef = useRef(false);
-  // Latest settings + callback, for handleStop: it can run from the screen
-  // track's "ended" listener, whose closure is from the render that started
-  // the share, so reading state directly there would be stale.
+  // Latest settings + callback, for handlers whose closures can be stale:
+  // handleStop runs from the screen track's "ended" listener, and the
+  // device request resolves long after the render that started it.
   const latestRef = useRef({
-    selectedWallpaperId: null as string | null,
+    background: DEFAULT_BACKGROUND as Background,
+    screenPlacement: DEFAULT_SCREEN_PLACEMENT,
     camOn: true,
     micOn: true,
     faceFrame: DEFAULT_FACE_FRAME,
@@ -144,7 +174,8 @@ export function useScreenRecording(options: UseScreenRecordingOptions = {}) {
   });
   useEffect(() => {
     latestRef.current = {
-      selectedWallpaperId,
+      background,
+      screenPlacement,
       camOn,
       micOn,
       faceFrame,
@@ -154,8 +185,8 @@ export function useScreenRecording(options: UseScreenRecordingOptions = {}) {
   });
 
   // One compositor for the whole session, built as soon as the canvas is
-  // mounted — see the file header. Declared before the effects that push
-  // wallpaper/crop/face-frame into it so those land on first render too.
+  // mounted. Declared before the effects that push settings into it so
+  // those land on first render too.
   useEffect(() => {
     if (!canvasRef.current || compositorRef.current) return;
     const compositor = new Compositor(canvasRef.current, { width: CANVAS_WIDTH, height: CANVAS_HEIGHT });
@@ -163,66 +194,155 @@ export function useScreenRecording(options: UseScreenRecordingOptions = {}) {
     compositorRef.current = compositor;
   }, []);
 
-  // Live-updates the compositor whenever a crop slider moves.
+  // Push each setting into the compositor as it changes, so every control
+  // updates the preview live.
   useEffect(() => {
     compositorRef.current?.setScreenCrop({ top: cropTop, bottom: cropBottom, left: cropLeft, right: cropRight });
   }, [cropTop, cropBottom, cropLeft, cropRight]);
 
-  // Same for the face frame — so resizing/reshaping it, or nudging its
-  // position via the tap-to-adjust overlay, updates the canvas immediately.
   useEffect(() => {
     compositorRef.current?.setFaceFrame(faceFrame);
   }, [faceFrame]);
 
-  // Restore the saved frame after mount rather than in a useState
+  useEffect(() => {
+    compositorRef.current?.setFaceLabel(faceLabel);
+  }, [faceLabel]);
+
+  useEffect(() => {
+    compositorRef.current?.setScreenPlacement(screenPlacement);
+  }, [screenPlacement]);
+
+  useEffect(() => {
+    compositorRef.current?.setBackgroundBlur(backgroundBlur);
+  }, [backgroundBlur]);
+
+  // The background itself, plus — for an uploaded image — loading the
+  // picture out of IndexedDB and handing it over once decoded. A stale
+  // load (the user already picked something else) is ignored.
+  useEffect(() => {
+    const compositor = compositorRef.current;
+    compositor?.setBackground(background);
+    compositor?.setBackgroundImage(null);
+    if (background.type !== "image") return;
+    let cancelled = false;
+    void (async () => {
+      const url = await getImageUrl(background.imageId);
+      if (cancelled) return;
+      if (!url) {
+        // Deleted from another tab, or storage was cleared.
+        setBackgroundState(DEFAULT_BACKGROUND);
+        return;
+      }
+      const img = new window.Image();
+      img.src = url;
+      try {
+        await img.decode();
+      } catch {
+        return;
+      }
+      if (!cancelled) compositorRef.current?.setBackgroundImage(img);
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [background]);
+
+  // Restore saved settings after mount rather than in a useState
   // initialiser: localStorage doesn't exist during SSR, and seeding it
   // lazily on the client only would make the server and client markup
   // disagree on the controls' rendered values.
   useEffect(() => {
-    // eslint-disable-next-line react-hooks/set-state-in-effect
+    /* eslint-disable react-hooks/set-state-in-effect */
     setFaceFrameState(clampFaceFramePosition(loadFaceFrame()));
+    setBackgroundState(loadBackground());
+    setBackgroundBlurState(loadBackgroundBlur());
+    setScreenPlacementState(loadScreenPlacement());
+    setFaceLabelState(loadFaceLabel());
+    /* eslint-enable react-hooks/set-state-in-effect */
   }, []);
 
+  // Ask for camera + mic as soon as the page loads, and release
+  // everything if the page unmounts mid-session.
   useEffect(() => {
-    wallpapersApi
-      .list()
-      .then(({ wallpapers }) => {
-        setWallpapers(wallpapers);
-        setSelectedWallpaperId((current) => current ?? wallpapers[0]?.id ?? null);
-      })
-      .catch(() => setError("Couldn't load wallpapers"))
-      .finally(() => setWallpapersLoading(false));
-  }, []);
-
-  // Belt-and-braces cleanup if the caller's page unmounts mid-session.
-  useEffect(() => {
+    mountedRef.current = true;
+    void requestDevices();
     return () => {
+      mountedRef.current = false;
       compositorRef.current?.stop();
       compositorRef.current = null;
-      stopStream(streamsRef.current?.screenStream);
-      stopStream(streamsRef.current?.webcamStream);
-      stopStream(streamsRef.current?.micStream);
+      stopStream(screenStreamRef.current);
+      stopStream(webcamStreamRef.current);
+      stopStream(micStreamRef.current);
+      screenStreamRef.current = null;
+      webcamStreamRef.current = null;
+      micStreamRef.current = null;
       if (timerRef.current) clearInterval(timerRef.current);
     };
   }, []);
 
-  const selectedWallpaper = wallpapers.find((w) => w.id === selectedWallpaperId) ?? null;
-  const selectedWallpaperUrl = selectedWallpaper?.url ?? null;
-
-  // Push the chosen wallpaper into the compositor as soon as it changes,
-  // rather than only when the share starts — that's what makes clicking
-  // through the wallpaper grid update the preview live. The Image is
-  // handed over immediately and drawn once `complete` flips (the
-  // compositor already no-ops on a not-yet-loaded image).
-  useEffect(() => {
-    if (!selectedWallpaperUrl) {
-      compositorRef.current?.setWallpaper(null);
+  /** Opens camera + mic (re-requesting replaces any existing streams) and
+   * attaches the camera to the compositor so it's live in the preview. */
+  async function requestDevices() {
+    if (!devicesSupported()) {
+      setDeviceStatus("unsupported");
       return;
     }
-    const img = new window.Image();
-    img.src = selectedWallpaperUrl;
-    compositorRef.current?.setWallpaper(img);
-  }, [selectedWallpaperUrl]);
+    const requestId = ++deviceRequestRef.current;
+    setDeviceStatus("requesting");
+    const { webcamStream, micStream } = await getCameraAndMic();
+
+    if (!mountedRef.current || requestId !== deviceRequestRef.current) {
+      stopStream(webcamStream);
+      stopStream(micStream);
+      return;
+    }
+
+    stopStream(webcamStreamRef.current);
+    stopStream(micStreamRef.current);
+    webcamStreamRef.current = webcamStream;
+    micStreamRef.current = micStream;
+    setMicStream(micStream);
+    setCamAvailable(webcamStream !== null);
+    setMicAvailable(micStream !== null);
+    setDeviceStatus(webcamStream || micStream ? "ready" : "blocked");
+
+    const { camOn: wantCam, micOn: wantMic } = latestRef.current;
+    webcamStream?.getVideoTracks().forEach((t) => (t.enabled = wantCam));
+    micStream?.getAudioTracks().forEach((t) => (t.enabled = wantMic));
+
+    const video = webcamVideoRef.current;
+    if (webcamStream && video) {
+      video.srcObject = webcamStream;
+      try {
+        await video.play();
+      } catch {
+        // Autoplay of a muted <video> is always allowed; ignore the rare
+        // interrupted-play rejection.
+      }
+      compositorRef.current?.setWebcamVideo(wantCam ? video : null);
+    } else {
+      compositorRef.current?.setWebcamVideo(null);
+    }
+  }
+
+  // ── Scene setters (each one persists) ──────────────────────────────
+
+  function setBackground(next: Background) {
+    setBackgroundState(next);
+    saveBackground(next);
+  }
+
+  function setBackgroundBlur(next: number) {
+    const clamped = clampBlur(next);
+    setBackgroundBlurState(clamped);
+    saveBackgroundBlur(clamped);
+  }
+
+  function setScreenPlacement(next: ScreenPlacement) {
+    const clamped = clampScreenPlacement(next);
+    setScreenPlacementState(clamped);
+    saveScreenPlacement(clamped);
+  }
 
   /** Updates the face frame and persists it, keeping it fully on-canvas. */
   function setFaceFrame(next: FaceFrame) {
@@ -231,105 +351,89 @@ export function useScreenRecording(options: UseScreenRecordingOptions = {}) {
     saveFaceFrame(clamped);
   }
 
-  /** Detaches every live media source from the compositor and the hidden
-   * <video> elements, leaving the compositor itself running so it falls
-   * back to the setup preview (wallpaper + screen placeholder). */
-  function releaseCapture() {
-    stopStream(streamsRef.current?.screenStream);
-    stopStream(streamsRef.current?.webcamStream);
-    stopStream(streamsRef.current?.micStream);
-    streamsRef.current = null;
-    if (screenVideoRef.current) screenVideoRef.current.srcObject = null;
-    if (webcamVideoRef.current) webcamVideoRef.current.srcObject = null;
-    compositorRef.current?.setScreenVideo(null);
-    compositorRef.current?.setWebcamVideo(null);
+  function setFaceLabel(next: string) {
+    const trimmed = next.slice(0, FACE_LABEL_MAX_LENGTH);
+    setFaceLabelState(trimmed);
+    saveFaceLabel(trimmed);
   }
 
-  async function handleStartSetup() {
-    setError(null);
-    try {
-      // Screen + camera + mic permission is asked for right here, all at
-      // once — never earlier. Nothing before this point (picking a
-      // wallpaper, sizing the face frame) touches getUserMedia/
-      // getDisplayMedia at all.
-      const streams = await startCapture();
-      streamsRef.current = streams;
-
-      const camIsAvailable = streams.webcamStream !== null;
-      const micIsAvailable = streams.micStream !== null;
-      setCamAvailable(camIsAvailable);
-      setMicAvailable(micIsAvailable);
-      setCamOn(camIsAvailable && includeWebcam);
-      setMicOn(micIsAvailable && includeMic);
-      if (!camIsAvailable || !micIsAvailable) {
-        setError(
-          [!camIsAvailable && "No camera available.", !micIsAvailable && "No microphone available."]
-            .filter(Boolean)
-            .join(" ")
-        );
-      }
-
-      // Apply the setup screen's initial on/off choice to the freshly
-      // captured tracks (whichever were actually granted).
-      streams.webcamStream?.getVideoTracks().forEach((t) => (t.enabled = includeWebcam));
-      streams.micStream?.getAudioTracks().forEach((t) => (t.enabled = includeMic));
-
-      if (screenVideoRef.current) {
-        screenVideoRef.current.srcObject = streams.screenStream;
-        await screenVideoRef.current.play();
-      }
-      if (streams.webcamStream && webcamVideoRef.current) {
-        webcamVideoRef.current.srcObject = streams.webcamStream;
-        await webcamVideoRef.current.play();
-      }
-
-      // If the user stops sharing via the browser's own "Stop sharing" bar.
-      streams.screenStream.getVideoTracks()[0]?.addEventListener("ended", () => {
-        void handleStop();
-      });
-
-      // The compositor has been running since mount (wallpaper + face
-      // frame already applied) — the share just attaches the real screen
-      // and webcam video for the first time.
-      const compositor = compositorRef.current;
-      if (!compositor) return;
-      compositor.setScreenVideo(screenVideoRef.current);
-      compositor.setWebcamVideo(camIsAvailable && includeWebcam ? webcamVideoRef.current : null);
-      compositor.start();
-
-      setStage("live");
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Couldn't start screen/webcam capture");
-    }
+  /** One-click layout: screen placement + face frame + camera on/off. */
+  function applyLayout(layout: LayoutPreset) {
+    setScreenPlacement(layout.screen);
+    setFaceFrame(layout.faceFrame);
+    if (layout.camera !== camOn) setCam(layout.camera);
   }
 
-  function toggleCam() {
-    if (!streamsRef.current?.webcamStream) return;
-    const next = !camOn;
-    streamsRef.current.webcamStream.getVideoTracks().forEach((t) => (t.enabled = next));
+  // ── Devices ────────────────────────────────────────────────────────
+
+  function setCam(next: boolean) {
+    // Without a stream there's nothing to show either way; still record
+    // the preference so it applies once the camera is granted.
+    webcamStreamRef.current?.getVideoTracks().forEach((t) => (t.enabled = next));
     // Removes (or restores) the overlay itself, not just freezing/blacking
-    // it out — an off camera means no circle drawn at all.
-    compositorRef.current?.setWebcamVideo(next ? webcamVideoRef.current : null);
+    // it out — an off camera means no frame drawn at all.
+    compositorRef.current?.setWebcamVideo(next && webcamStreamRef.current ? webcamVideoRef.current : null);
     if (next && (stage === "recording" || stage === "paused")) usedWebcamRef.current = true;
     setCamOn(next);
   }
 
+  function toggleCam() {
+    setCam(!camOn);
+  }
+
   function toggleMic() {
-    if (!streamsRef.current?.micStream) return;
     const next = !micOn;
-    streamsRef.current.micStream.getAudioTracks().forEach((t) => (t.enabled = next));
+    micStreamRef.current?.getAudioTracks().forEach((t) => (t.enabled = next));
     if (next && (stage === "recording" || stage === "paused")) usedMicRef.current = true;
     setMicOn(next);
   }
 
+  /** Detaches the screen share, leaving camera + mic running and the
+   * compositor falling back to the setup preview's screen placeholder. */
+  function releaseScreen() {
+    stopStream(screenStreamRef.current);
+    screenStreamRef.current = null;
+    if (screenVideoRef.current) screenVideoRef.current.srcObject = null;
+    compositorRef.current?.setScreenVideo(null);
+  }
+
+  async function handleShareScreen() {
+    setError(null);
+    try {
+      // Must run straight from the click — anything awaited before this
+      // can use up the user gesture getDisplayMedia needs.
+      const screenStream = await startScreenShare();
+      screenStreamRef.current = screenStream;
+
+      if (screenVideoRef.current) {
+        screenVideoRef.current.srcObject = screenStream;
+        await screenVideoRef.current.play();
+      }
+
+      // If the user stops sharing via the browser's own "Stop sharing" bar.
+      screenStream.getVideoTracks()[0]?.addEventListener("ended", () => {
+        if (screenStreamRef.current !== screenStream) return;
+        if (recorderRef.current) void handleStop();
+        else handleCancelLive();
+      });
+
+      compositorRef.current?.setScreenVideo(screenVideoRef.current);
+      compositorRef.current?.start();
+      setStage("live");
+
+      // Camera/mic were blocked or dismissed earlier — try once more now
+      // the user has clearly engaged (a no-op prompt-wise if still denied).
+      if (deviceStatus === "blocked") void requestDevices();
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "NotAllowedError") return; // picker cancelled
+      setError(err instanceof Error ? err.message : "Couldn't start the screen share");
+    }
+  }
+
   /** Backs out of the "live" preview (screen shared, not recording yet)
-   * back to setup — e.g. to pick a different wallpaper or re-share a
-   * different window. Unlike resetToSetup (which only clears recording
-   * state after a stop), this actually tears down the in-progress capture
-   * streams, since nothing else has stopped them yet. The compositor
-   * keeps running and falls back to the setup preview. */
+   * back to setup — e.g. to share a different window. */
   function handleCancelLive() {
-    releaseCapture();
+    releaseScreen();
     setStage("setup");
   }
 
@@ -344,22 +448,22 @@ export function useScreenRecording(options: UseScreenRecordingOptions = {}) {
     if (onBeforeRecordingStart) {
       const allowed = await onBeforeRecordingStart();
       if (!allowed) {
-        releaseCapture();
+        releaseScreen();
         setStage("setup");
         onRecordingBlocked?.();
         return;
       }
     }
 
-    const recorder = createRecorder(canvasRef.current, streamsRef.current?.micStream ?? null);
+    const recorder = createRecorder(canvasRef.current, micStreamRef.current);
     setFileExtension(recorder.fileExtension);
     recorder.start();
     recorderRef.current = recorder;
     recordStartRef.current = Date.now();
     pausedMsRef.current = 0;
     pauseStartedRef.current = null;
-    usedWebcamRef.current = camOn;
-    usedMicRef.current = micOn;
+    usedWebcamRef.current = camOn && camAvailable;
+    usedMicRef.current = micOn && micAvailable;
     setElapsedSeconds(0);
     timerRef.current = setInterval(() => setElapsedSeconds((s) => s + 1), 1000);
     setStage("recording");
@@ -380,10 +484,7 @@ export function useScreenRecording(options: UseScreenRecordingOptions = {}) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [stage, countdown]);
 
-  // Auto-stop once a configured cap is hit — a separate effect (rather
-  // than reacting inline in the timer tick) so the stop happens as a
-  // normal state-driven effect, not a side effect buried in a setState
-  // updater.
+  // Auto-stop once a configured cap is hit.
   useEffect(() => {
     if (stage !== "recording" || maxSeconds === undefined) return;
     if (elapsedSeconds >= maxSeconds) {
@@ -417,8 +518,7 @@ export function useScreenRecording(options: UseScreenRecordingOptions = {}) {
     if (timerRef.current) clearInterval(timerRef.current);
     compositorRef.current?.stop();
 
-    // Wall-clock duration (see the refs' comment above) — not the
-    // possibly-throttled elapsedSeconds display counter.
+    // Wall-clock duration (see the refs' comment above).
     let pausedMs = pausedMsRef.current;
     if (pauseStartedRef.current !== null) {
       pausedMs += Date.now() - pauseStartedRef.current;
@@ -430,11 +530,12 @@ export function useScreenRecording(options: UseScreenRecordingOptions = {}) {
     const fileExt = recorderRef.current?.fileExtension ?? "webm";
 
     const blob = recorderRef.current ? await recorderRef.current.stop() : null;
+    recorderRef.current = null;
 
-    // Only now that the recorder has flushed — releasing the capture any
+    // Only now that the recorder has flushed — releasing the screen any
     // earlier would let the setup placeholder be drawn into the canvas
     // (and so into the tail of the recording) while it was still reading.
-    releaseCapture();
+    releaseScreen();
     compositorRef.current?.start();
 
     stoppingRef.current = false;
@@ -450,7 +551,12 @@ export function useScreenRecording(options: UseScreenRecordingOptions = {}) {
         sizeBytes: blob.size,
         width: CANVAS_WIDTH,
         height: CANVAS_HEIGHT,
-        wallpaperId: latest.selectedWallpaperId,
+        background: latest.background,
+        screenScale: !latest.screenPlacement.visible
+          ? 0
+          : latest.background.type === "none"
+            ? 1
+            : latest.screenPlacement.scale,
         usedWebcam: usedWebcamRef.current,
         usedMic: usedMicRef.current,
         faceFrame: usedWebcamRef.current ? latest.faceFrame : null,
@@ -463,8 +569,7 @@ export function useScreenRecording(options: UseScreenRecordingOptions = {}) {
   }
 
   /** Back to a clean slate for another recording. Callers with their own
-   * extra "stopped"-stage state (a title field, a video preview URL, …)
-   * should clear that themselves alongside calling this. */
+   * extra "stopped"-stage state should clear that themselves too. */
   function resetToSetup() {
     setRecordingBlob(null);
     setElapsedSeconds(0);
@@ -474,20 +579,29 @@ export function useScreenRecording(options: UseScreenRecordingOptions = {}) {
 
   return {
     stage,
-    wallpapers,
-    wallpapersLoading,
-    selectedWallpaperId,
-    setSelectedWallpaperId,
-    includeWebcam,
-    setIncludeWebcam,
-    includeMic,
-    setIncludeMic,
+    // scene
+    background,
+    setBackground,
+    backgroundBlur,
+    setBackgroundBlur,
+    screenPlacement,
+    setScreenPlacement,
+    faceFrame,
+    setFaceFrame,
+    faceLabel,
+    setFaceLabel,
+    applyLayout,
+    // devices
+    deviceStatus,
+    requestDevices,
     camOn,
     micOn,
     camAvailable,
     micAvailable,
+    micStream,
     toggleCam,
     toggleMic,
+    // crop
     cropTop,
     setCropTop,
     cropBottom,
@@ -496,8 +610,7 @@ export function useScreenRecording(options: UseScreenRecordingOptions = {}) {
     setCropLeft,
     cropRight,
     setCropRight,
-    faceFrame,
-    setFaceFrame,
+    // recording
     countdown,
     elapsedSeconds,
     error,
@@ -508,7 +621,7 @@ export function useScreenRecording(options: UseScreenRecordingOptions = {}) {
     canvasRef,
     screenVideoRef,
     webcamVideoRef,
-    handleStartSetup,
+    handleShareScreen,
     handleBeginCountdown,
     handleCancelLive,
     handlePause,

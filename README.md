@@ -1,7 +1,7 @@
 # Screensy
 
-Windows-friendly screen recorder: screen share + face cam + custom wallpaper
-backgrounds, composited and recorded entirely in the browser. No account is
+Windows-friendly screen recorder: screen share + face cam + gradient / solid-colour
+backgrounds (presets or your own, built with a colour wheel), composited and recorded entirely in the browser. No account is
 needed. (Repo/package names still say `screen-recorder` internally.)
 
 ## Stack
@@ -18,7 +18,7 @@ A single **Next.js 16** app (App Router), run with **Bun**:
 Recordings are **never uploaded**. The browser records the video and
 downloads it straight to the user's machine. The server stores only
 metadata about each recording in the `Recording` table: duration, paused
-time, wallpaper, format, size, resolution, webcam/mic usage, face-cam frame,
+time, background + screen size, format, size, resolution, webcam/mic usage, face-cam frame,
 crop and user agent. Each row is linked to an anonymous `Device`, keyed by
 the UUID kept in localStorage (`src/lib/device-id.ts`).
 
@@ -28,19 +28,18 @@ the UUID kept in localStorage (`src/lib/device-id.ts`).
 prisma/
   schema.prisma        Device, Wallpaper, Recording, TrialAttempt
   migrations/
-  seed.ts              curated default wallpapers
 src/
   app/
     page.tsx           the recorder
     api/health         GET
-    api/v1/wallpapers  GET   default wallpapers
     api/v1/recordings  POST  log a finished recording's metadata (upserts Device)
     api/v1/try/*       track / status / stats / devices (stats + devices need ?key=TRY_STATS_KEY)
   lib/
     db.ts              Prisma client (node-postgres adapter)
     validation.ts      zod request schemas
     api.ts             client-side fetch wrapper
-    recording/         capture, compositor, recorder, use-screen-recording hook
+    recording/         capture, compositor, recorder, backgrounds (presets, all
+                       client-side), face frame, use-screen-recording hook
   generated/prisma/    generated Prisma client (gitignored)
 ```
 
@@ -50,7 +49,6 @@ src/
 cp .env.example .env     # set DATABASE_URL and TRY_STATS_KEY
 bun install              # also runs `prisma generate`
 bun run db:migrate       # apply migrations
-bun run db:seed          # seed the default wallpapers
 bun run dev              # http://localhost:3000
 ```
 

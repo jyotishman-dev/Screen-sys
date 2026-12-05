@@ -1,5 +1,5 @@
-// Draws the composited frame — wallpaper background, the screen share
-// inset with rounded corners (with a manual crop so browser chrome/OS
+// Draws the composited frame — background (gradient / solid colour, see
+// background.ts), the screen share inset with rounded corners (with a manual crop so browser chrome/OS
 // taskbars can be cut out — we can't reliably auto-detect those), and (if
 // enabled) the face-cam overlay — onto a canvas, continuously. canvas.captureStream() (see recorder.ts)
 // reads straight off this canvas, so whatever's drawn here is what gets
@@ -23,6 +23,20 @@
 // live-updated as the user adjusts the sliders or nudges it on the
 // preview.
 
+import {
+  clampBlur,
+  DEFAULT_BACKGROUND,
+  drawImageCover,
+  MAX_BLUR_PX,
+  paintBackground,
+  type Background,
+} from "@/lib/recording/background";
+import {
+  clampScreenPlacement,
+  DEFAULT_SCREEN_PLACEMENT,
+  screenRect,
+  type ScreenPlacement,
+} from "@/lib/recording/layouts";
 import {
   DEFAULT_FACE_FRAME,
   faceFrameRadius,
@@ -50,10 +64,8 @@ const NO_CROP: ScreenCrop = { top: 0, bottom: 0, left: 0, right: 0 };
 
 const TARGET_FPS = 30;
 
-// Proportions of the canvas's own width/height, so the frame scales
-// correctly regardless of the exact canvas size (see CANVAS_WIDTH/HEIGHT
-// in the record page).
-const FRAME_MARGIN = 0.06;
+// Proportion of the canvas's own width, so the corners scale correctly
+// regardless of the exact canvas size.
 const FRAME_RADIUS = 0.025;
 
 // Deliberately a plain string run inside a Blob-URL worker rather than a
@@ -79,7 +91,20 @@ export class Compositor {
   private worker: Worker | null = null;
   private workerUrl: string | null = null;
   private fallbackIntervalId: ReturnType<typeof setInterval> | null = null;
-  private wallpaperImg: HTMLImageElement | null = null;
+  private background: Background = DEFAULT_BACKGROUND;
+  private backgroundImage: HTMLImageElement | null = null;
+  private backgroundBlur = 0;
+  private screenPlacement: ScreenPlacement = DEFAULT_SCREEN_PLACEMENT;
+  private faceLabel = "";
+  // Static backgrounds (gradient / colour / image, blurred or not) are
+  // painted once into this offscreen canvas and just blitted each frame —
+  // re-running a full-res blur filter 30 times a second would be wasteful.
+  private bgCache: HTMLCanvasElement | null = null;
+  private bgDirty = true;
+  // Low-res scratch canvas for the blurred-screen background: blurring a
+  // tiny copy and scaling it up is far cheaper than blurring at 1080p,
+  // and the upscale adds its own softness anyway.
+  private blurScratch: HTMLCanvasElement | null = null;
   private screenVideo: HTMLVideoElement | null = null;
   private webcamVideo: HTMLVideoElement | null = null;
   private screenCrop: ScreenCrop = NO_CROP;
@@ -96,8 +121,33 @@ export class Compositor {
     this.ctx = ctx;
   }
 
-  setWallpaper(img: HTMLImageElement | null) {
-    this.wallpaperImg = img;
+  setBackground(bg: Background) {
+    this.background = bg;
+    this.bgDirty = true;
+  }
+
+  /** The decoded picture for an `image` background (null until loaded). */
+  setBackgroundImage(img: HTMLImageElement | null) {
+    this.backgroundImage = img;
+    this.bgDirty = true;
+  }
+
+  /** 0–1; applies to image and blurred-screen backgrounds. */
+  setBackgroundBlur(blur: number) {
+    this.backgroundBlur = clampBlur(blur);
+    this.bgDirty = true;
+  }
+
+  /** Size/position/visibility of the screen share (see layouts.ts).
+   * Size and position are ignored when the background is `none` — that's
+   * always full-bleed. */
+  setScreenPlacement(placement: ScreenPlacement) {
+    this.screenPlacement = clampScreenPlacement(placement);
+  }
+
+  /** Optional name tag drawn on the face cam; empty string for none. */
+  setFaceLabel(label: string) {
+    this.faceLabel = label.trim();
   }
 
   setScreenVideo(video: HTMLVideoElement | null) {
@@ -161,38 +211,97 @@ export class Compositor {
 
     ctx.clearRect(0, 0, width, height);
 
-    if (this.wallpaperImg?.complete) {
-      drawCover(ctx, this.wallpaperImg, 0, 0, width, height);
-    } else {
-      ctx.fillStyle = "#1e1e2e";
-      ctx.fillRect(0, 0, width, height);
-    }
+    this.drawBackground(width, height);
 
     this.drawScreenFrame(width, height);
     this.drawWebcamOverlay(width, height);
   }
 
-  /** Just the screen-share, inset from the canvas edges (so the wallpaper
-   * shows around it) with rounded corners and a soft shadow — no extra
-   * chrome/frame drawn around it. */
-  private drawScreenFrame(width: number, height: number) {
+  private blurPx(width: number): number {
+    return this.backgroundBlur * MAX_BLUR_PX * (width / 1920);
+  }
+
+  private drawBackground(width: number, height: number) {
     const { ctx } = this;
 
-    const frameX = width * FRAME_MARGIN;
-    const frameY = height * FRAME_MARGIN;
-    const frameW = width - frameX * 2;
-    const frameH = height - frameY * 2;
-    const radius = width * FRAME_RADIUS;
+    if (this.background.type === "screen" && this.screenVideo && this.screenVideo.readyState >= 2) {
+      this.drawBlurredScreen(width, height);
+      return;
+    }
 
-    // Soft shadow behind the frame.
+    if (!this.bgCache) {
+      this.bgCache = document.createElement("canvas");
+      this.bgDirty = true;
+    }
+    if (this.bgDirty || this.bgCache.width !== width || this.bgCache.height !== height) {
+      this.bgCache.width = width;
+      this.bgCache.height = height;
+      const cacheCtx = this.bgCache.getContext("2d");
+      if (cacheCtx) {
+        paintBackground(cacheCtx, this.background, width, height, this.backgroundImage, this.blurPx(width));
+      }
+      this.bgDirty = false;
+    }
+    ctx.drawImage(this.bgCache, 0, 0);
+  }
+
+  /** The shared screen itself, zoomed to cover the canvas and blurred. */
+  private drawBlurredScreen(width: number, height: number) {
+    const video = this.screenVideo;
+    if (!video) return;
+    const SCRATCH_W = 320;
+    const SCRATCH_H = Math.round((SCRATCH_W * height) / width);
+    if (!this.blurScratch) this.blurScratch = document.createElement("canvas");
+    const scratch = this.blurScratch;
+    if (scratch.width !== SCRATCH_W || scratch.height !== SCRATCH_H) {
+      scratch.width = SCRATCH_W;
+      scratch.height = SCRATCH_H;
+    }
+    const sctx = scratch.getContext("2d");
+    if (!sctx) return;
+    // Always at least a little blur — an unblurred mirror of the screen
+    // behind the screen would just look like a rendering glitch.
+    const blur = Math.max(1.5, (this.backgroundBlur * MAX_BLUR_PX * SCRATCH_W) / 1920);
+    const pad = blur * 2;
+    sctx.save();
+    sctx.filter = `blur(${blur}px)`;
+    drawImageCover(sctx, video, video.videoWidth, video.videoHeight, -pad, -pad, SCRATCH_W + pad * 2, SCRATCH_H + pad * 2);
+    sctx.restore();
+
+    const { ctx } = this;
     ctx.save();
-    ctx.shadowColor = "rgba(0,0,0,0.35)";
-    ctx.shadowBlur = width * 0.018;
-    ctx.shadowOffsetY = height * 0.01;
-    roundedRectPath(ctx, frameX, frameY, frameW, frameH, radius);
-    ctx.fillStyle = "#111";
-    ctx.fill();
+    ctx.imageSmoothingQuality = "high";
+    ctx.drawImage(scratch, 0, 0, width, height);
+    // Slight darkening so the real screen on top stands out.
+    ctx.fillStyle = "rgba(0,0,0,0.18)";
+    ctx.fillRect(0, 0, width, height);
     ctx.restore();
+  }
+
+  /** Just the screen-share, scaled down from the canvas edges (so the
+   * background shows around it) with rounded corners and a soft shadow —
+   * or full-bleed, square-cornered and shadowless with no background. */
+  private drawScreenFrame(width: number, height: number) {
+    const { ctx } = this;
+    if (!this.screenPlacement.visible) return;
+
+    const placement =
+      this.background.type === "none" ? { ...this.screenPlacement, scale: 1, x: 0.5, y: 0.5 } : this.screenPlacement;
+    const fullBleed = placement.scale >= 0.999;
+    const { x: frameX, y: frameY, w: frameW, h: frameH } = screenRect(placement, width, height);
+    const radius = fullBleed ? 0 : width * FRAME_RADIUS;
+
+    // Soft shadow behind the frame (nothing to cast it on when full-bleed).
+    if (!fullBleed) {
+      ctx.save();
+      ctx.shadowColor = "rgba(0,0,0,0.35)";
+      ctx.shadowBlur = width * 0.018;
+      ctx.shadowOffsetY = height * 0.01;
+      roundedRectPath(ctx, frameX, frameY, frameW, frameH, radius);
+      ctx.fillStyle = "#111";
+      ctx.fill();
+      ctx.restore();
+    }
 
     ctx.save();
     roundedRectPath(ctx, frameX, frameY, frameW, frameH, radius);
@@ -211,7 +320,7 @@ export class Compositor {
       // would otherwise flash into a recording on a momentary stall.
     } else {
       // Nothing shared at all — the setup-stage preview, where the point
-      // is to show what the wallpaper and face frame will look like
+      // is to show what the background and face frame will look like
       // before committing to a screen share.
       drawScreenPlaceholder(ctx, frameX, frameY, frameW, frameH);
     }
@@ -249,6 +358,37 @@ export class Compositor {
     ctx.lineWidth = borderWidth;
     ctx.strokeStyle = "#fff";
     ctx.stroke();
+    ctx.restore();
+
+    if (this.faceLabel) this.drawFaceLabel(rect, width, height);
+  }
+
+  /** A pill-shaped name tag straddling the bottom edge of the face cam. */
+  private drawFaceLabel(rect: FrameRect, width: number, height: number) {
+    const { ctx } = this;
+    const fontSize = Math.round(Math.min(44, Math.max(18, Math.min(rect.w, rect.h) * 0.085)));
+    ctx.save();
+    ctx.font = `600 ${fontSize}px system-ui, -apple-system, "Segoe UI", sans-serif`;
+    const padX = fontSize * 0.75;
+    const pillH = fontSize * 1.8;
+    const maxTextW = Math.max(rect.w * 1.4, fontSize * 4);
+    const text = fitText(ctx, this.faceLabel, maxTextW);
+    const pillW = ctx.measureText(text).width + padX * 2;
+    const margin = width * 0.008;
+    const cx = Math.min(width - margin - pillW / 2, Math.max(margin + pillW / 2, rect.x + rect.w / 2));
+    // Centred on the bottom edge, nudged up a touch — but always on canvas.
+    const cy = Math.min(height - margin - pillH / 2, rect.y + rect.h - pillH * 0.1);
+
+    roundedRectPath(ctx, cx - pillW / 2, cy - pillH / 2, pillW, pillH, pillH / 2);
+    ctx.shadowColor = "rgba(0,0,0,0.3)";
+    ctx.shadowBlur = fontSize * 0.5;
+    ctx.fillStyle = "rgba(17,17,24,0.82)";
+    ctx.fill();
+    ctx.shadowColor = "transparent";
+    ctx.fillStyle = "#fff";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(text, cx, cy + fontSize * 0.04);
     ctx.restore();
   }
 }
@@ -356,6 +496,14 @@ function drawCoverCropped(
     srcW * scale,
     srcH * scale
   );
+}
+
+/** Truncates with an ellipsis so the text fits `maxWidth` in ctx's font. */
+function fitText(ctx: CanvasRenderingContext2D, text: string, maxWidth: number): string {
+  if (ctx.measureText(text).width <= maxWidth) return text;
+  let t = text;
+  while (t.length > 1 && ctx.measureText(`${t}…`).width > maxWidth) t = t.slice(0, -1);
+  return `${t.trimEnd()}…`;
 }
 
 function clamp01(n: number): number {

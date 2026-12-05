@@ -1,7 +1,7 @@
 // The face-cam overlay's geometry — width, height, corner rounding, and
 // position — shared by the compositor (which draws it onto the recorded
-// canvas) and the UI (the size/rounding sliders + the tap-to-adjust
-// overlay on the preview).
+// canvas) and the UI (the size/rounding sliders + the drag/resize
+// overlay on the preview, see FaceFrameEditor).
 //
 // Everything here is stored as *fractions* of the canvas rather than
 // pixels, so a frame configured against the on-screen preview lands in
@@ -22,16 +22,20 @@ export interface FaceFrame {
   y: number;
 }
 
-// Wide open on purpose — the width/height controls are free-typed number
-// inputs, not sliders, so these only guard against a degenerate (zero,
-// negative, or bigger-than-the-canvas) frame rather than steering the
-// user toward some "normal" range.
+// Wide open on purpose — these only guard against a degenerate (zero,
+// negative, or bigger-than-the-canvas) frame. Direct manipulation on the
+// preview uses the larger FACE_FRAME_MIN_DRAG_SIZE so the handles never
+// collapse into each other.
 export const FACE_FRAME_MIN_WIDTH = 0.01;
 export const FACE_FRAME_MAX_WIDTH = 1;
 export const FACE_FRAME_MIN_HEIGHT = 0.01;
 export const FACE_FRAME_MAX_HEIGHT = 1;
 
-/** How far one nudge-button tap moves the frame, as a fraction of the
+/** Smallest width/height (canvas fractions) reachable by dragging a
+ * resize handle on the preview. */
+export const FACE_FRAME_MIN_DRAG_SIZE = 0.04;
+
+/** How far one arrow-key press moves the frame, as a fraction of the
  * canvas's own width/height — i.e. the same units as x/y. */
 export const FACE_FRAME_NUDGE_STEP = 0.025;
 
@@ -109,11 +113,100 @@ const NUDGE_DELTAS: Record<FaceFrameNudgeDirection, { x: number; y: number }> = 
 };
 
 /** Moves the frame one step (see FACE_FRAME_NUDGE_STEP) in a direction,
- * clamped back onto the canvas — the only way to reposition the frame,
- * used by the "tap to adjust" overlay's arrow buttons. */
+ * clamped back onto the canvas — the keyboard alternative to dragging. */
 export function nudgeFaceFrame(frame: FaceFrame, direction: FaceFrameNudgeDirection): FaceFrame {
   const delta = NUDGE_DELTAS[direction];
   return clampFaceFramePosition({ ...frame, x: frame.x + delta.x, y: frame.y + delta.y });
+}
+
+/** Which side(s) of the frame a resize handle controls. Edge handles
+ * change width or height alone; corner handles scale proportionally. */
+export type FaceFrameHandle = "n" | "s" | "e" | "w" | "ne" | "nw" | "se" | "sw";
+
+/** Pointer movement since the drag started, as canvas fractions. */
+export interface DragDelta {
+  dx: number;
+  dy: number;
+}
+
+/** Repositions the frame by a drag delta from where it started. */
+export function moveFaceFrame(start: FaceFrame, delta: DragDelta): FaceFrame {
+  return clampFaceFramePosition({ ...start, x: start.x + delta.dx, y: start.y + delta.dy });
+}
+
+/**
+ * Resizes the frame from `start` by dragging `handle`, keeping the
+ * opposite edge/corner pinned in place (like any design tool).
+ *
+ * - Edge handles (n/s/e/w) change only that dimension.
+ * - Corner handles scale width and height together, preserving the
+ *   frame's aspect ratio. The scale factor is the drag projected onto the
+ *   frame's diagonal (in pixels, so a 16:9 canvas doesn't skew it), which
+ *   feels natural whichever way the pointer wanders.
+ *
+ * `aspect` is canvas width / height, needed to compare horizontal and
+ * vertical fractions in the same (pixel) units.
+ */
+export function resizeFaceFrame(start: FaceFrame, handle: FaceFrameHandle, delta: DragDelta, aspect: number): FaceFrame {
+  const min = FACE_FRAME_MIN_DRAG_SIZE;
+  let left = start.x - start.width / 2;
+  let right = start.x + start.width / 2;
+  let top = start.y - start.height / 2;
+  let bottom = start.y + start.height / 2;
+
+  const east = handle.includes("e");
+  const west = handle.includes("w");
+  const north = handle.includes("n");
+  const south = handle.includes("s");
+
+  if (handle.length === 2) {
+    // Corner: proportional scale anchored at the opposite corner.
+    const sx = east ? 1 : -1;
+    const sy = south ? 1 : -1;
+    const w0 = start.width * aspect; // px-proportional units
+    const h0 = start.height;
+    const along = (sx * delta.dx * aspect * w0 + sy * delta.dy * h0) / (w0 * w0 + h0 * h0);
+    let s = 1 + along;
+
+    // Room left before hitting the canvas edge on the growing sides.
+    const anchorX = east ? left : right;
+    const anchorY = south ? top : bottom;
+    const maxW = east ? 1 - anchorX : anchorX;
+    const maxH = south ? 1 - anchorY : anchorY;
+    const sMax = Math.min(maxW / start.width, maxH / start.height);
+    const sMin = Math.max(min / start.width, min / start.height);
+    s = Math.min(sMax, Math.max(Math.min(sMin, sMax), s));
+
+    const w = start.width * s;
+    const h = start.height * s;
+    left = east ? anchorX : anchorX - w;
+    right = left + w;
+    top = south ? anchorY : anchorY - h;
+    bottom = top + h;
+  } else {
+    if (east) right = Math.min(1, Math.max(left + min, right + delta.dx));
+    if (west) left = Math.max(0, Math.min(right - min, left + delta.dx));
+    if (south) bottom = Math.min(1, Math.max(top + min, bottom + delta.dy));
+    if (north) top = Math.max(0, Math.min(bottom - min, top + delta.dy));
+  }
+
+  return clampFaceFramePosition({
+    ...start,
+    width: right - left,
+    height: bottom - top,
+    x: (left + right) / 2,
+    y: (top + bottom) / 2,
+  });
+}
+
+/** Scales the frame around its own centre by `factor` (keeping its aspect
+ * ratio) — for the size slider, mouse wheel and +/- keys. */
+export function scaleFaceFrame(start: FaceFrame, factor: number): FaceFrame {
+  const min = FACE_FRAME_MIN_DRAG_SIZE;
+  const fMin = Math.max(min / start.width, min / start.height);
+  const fMax = Math.min(1 / start.width, 1 / start.height);
+  const f = Math.min(fMax, Math.max(Math.min(fMin, fMax), factor));
+  return clampFaceFramePosition({ ...start, width: start.width * f, height: start.height * f });
 }
 
 const STORAGE_KEY = "screensy:face-frame";

@@ -5,8 +5,7 @@ import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
 
 import { CapturePreview } from "@/components/recording/capture-preview";
-import { CaptureSetupPanel } from "@/components/recording/capture-setup-panel";
-import { CropControls } from "@/components/recording/crop-controls";
+import { CustomizePanel } from "@/components/recording/customize-panel";
 import { RecordingControls } from "@/components/recording/recording-controls";
 import { SiteHeader } from "@/components/site-header";
 import { Alert } from "@/components/ui/alert";
@@ -34,45 +33,7 @@ export default function TryPage() {
 
   const videoUrlRef = useRef<string | null>(null);
 
-  const {
-    stage,
-    wallpapers,
-    wallpapersLoading,
-    selectedWallpaperId,
-    setSelectedWallpaperId,
-    includeWebcam,
-    setIncludeWebcam,
-    includeMic,
-    setIncludeMic,
-    camOn,
-    micOn,
-    camAvailable,
-    micAvailable,
-    toggleCam,
-    toggleMic,
-    cropTop,
-    setCropTop,
-    cropBottom,
-    setCropBottom,
-    cropLeft,
-    setCropLeft,
-    cropRight,
-    setCropRight,
-    faceFrame,
-    setFaceFrame,
-    countdown,
-    elapsedSeconds,
-    error: recordingError,
-    canvasRef,
-    screenVideoRef,
-    webcamVideoRef,
-    handleStartSetup,
-    handleBeginCountdown,
-    handlePause,
-    handleResume,
-    handleStop,
-    resetToSetup,
-  } = useScreenRecording({
+  const rec = useScreenRecording({
     maxSeconds: TRIAL_MAX_SECONDS,
     onCapReached: () => setError("That's the trial limit — sign up for unlimited length."),
     // This is the "tried it" event (see try.routes.ts) — and, since one
@@ -99,7 +60,22 @@ export default function TryPage() {
     },
   });
 
-  // The hook's own `error` is for capture/wallpaper failures; this page
+  const {
+    stage,
+    camOn,
+    camAvailable,
+    deviceStatus,
+    faceFrame,
+    setFaceFrame,
+    countdown,
+    error: recordingError,
+    canvasRef,
+    screenVideoRef,
+    webcamVideoRef,
+    resetToSetup,
+  } = rec;
+
+  // The hook's own `error` is for capture failures; this page
   // also wants to show its own cap/blocked messages through the same
   // Alert, so whichever fired most recently wins.
   const displayError = error ?? recordingError;
@@ -188,67 +164,40 @@ export default function TryPage() {
         <video ref={screenVideoRef} muted playsInline style={{ position: "absolute", width: 1, height: 1, opacity: 0, pointerEvents: "none" }} />
         <video ref={webcamVideoRef} muted playsInline style={{ position: "absolute", width: 1, height: 1, opacity: 0, pointerEvents: "none" }} />
 
-        {/* Also the setup-stage preview: nothing is shared or captured yet
-            (camera/screen permission is only asked for once "Choose what
-            to share" below is clicked), so the compositor just draws the
-            chosen wallpaper and a placeholder for the screen — tap the
-            face-frame outline right here to nudge it around before you
-            share (see FaceFrameTapOverlay). */}
         <CapturePreview
           canvasRef={canvasRef}
           countdown={countdown}
           showCountdown={stage === "countdown"}
           hidden={stage === "stopped"}
-          faceFrame={includeWebcam ? faceFrame : undefined}
+          faceFrame={camOn && (camAvailable || deviceStatus === "requesting") ? faceFrame : undefined}
           onFaceFrameChange={stage === "setup" || stage === "live" ? setFaceFrame : undefined}
+          faceFramePlaceholder={!(camAvailable && deviceStatus === "ready")}
         />
 
-        {stage === "setup" && (
-          <CaptureSetupPanel
-            wallpapers={wallpapers}
-            wallpapersLoading={wallpapersLoading}
-            selectedWallpaperId={selectedWallpaperId}
-            onSelectWallpaper={setSelectedWallpaperId}
-            faceFrame={faceFrame}
-            onFaceFrameChange={setFaceFrame}
-            includeWebcam={includeWebcam}
-            onIncludeWebcamChange={setIncludeWebcam}
-            includeMic={includeMic}
-            onIncludeMicChange={setIncludeMic}
-            onStartSetup={() => void handleStartSetup()}
-          />
-        )}
-
-        {stage === "live" && (
-          <CropControls
-            cropTop={cropTop}
-            onCropTopChange={setCropTop}
-            cropBottom={cropBottom}
-            onCropBottomChange={setCropBottom}
-            cropLeft={cropLeft}
-            onCropLeftChange={setCropLeft}
-            cropRight={cropRight}
-            onCropRightChange={setCropRight}
-          />
-        )}
-
-        {(stage === "live" || stage === "recording" || stage === "paused") && (
+        {stage !== "stopped" && stage !== "countdown" && (
           <RecordingControls
             stage={stage}
-            elapsedSeconds={elapsedSeconds}
+            elapsedSeconds={rec.elapsedSeconds}
             maxSeconds={TRIAL_MAX_SECONDS}
+            deviceStatus={deviceStatus}
+            onRequestDevices={() => void rec.requestDevices()}
             camAvailable={camAvailable}
             camOn={camOn}
-            onToggleCam={toggleCam}
-            micAvailable={micAvailable}
-            micOn={micOn}
-            onToggleMic={toggleMic}
-            onPause={handlePause}
-            onResume={handleResume}
-            onStop={() => void handleStop()}
-            onBeginCountdown={handleBeginCountdown}
+            onToggleCam={rec.toggleCam}
+            micAvailable={rec.micAvailable}
+            micOn={rec.micOn}
+            micStream={rec.micStream}
+            onToggleMic={rec.toggleMic}
+            onShareScreen={() => void rec.handleShareScreen()}
+            onCancelLive={rec.handleCancelLive}
+            onPause={rec.handlePause}
+            onResume={rec.handleResume}
+            onStop={() => void rec.handleStop()}
+            onBeginCountdown={rec.handleBeginCountdown}
           />
         )}
+
+        {(stage === "setup" || stage === "live") && <CustomizePanel rec={rec} />}
 
         {stage === "stopped" && videoUrl && (
           <div className="space-y-4 rounded-[1.75rem] border border-border bg-card p-6">
