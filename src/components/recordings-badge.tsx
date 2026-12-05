@@ -4,12 +4,11 @@ import { useEffect, useState } from "react";
 
 import { statsApi } from "@/lib/api";
 
-/** 7 → "7", 48 → "40+", 237 → "200+", 1450 → "1.4k+". Rounds *down*, so
- * the claim is always true. */
+/** 37 → "37", 112 → "100+", 187 → "150+", 237 → "200+", 1450 → "1.4k+".
+ * Rounds *down* in steps of 50, so the claim is always true. */
 export function formatRecordingCount(n: number): string {
-  if (n < 10) return String(n);
-  if (n < 100) return `${Math.floor(n / 10) * 10}+`;
-  if (n < 1000) return `${Math.floor(n / 100) * 100}+`;
+  if (n < 50) return String(n);
+  if (n < 1000) return `${Math.floor(n / 50) * 50}+`;
   const k = Math.floor(n / 100) / 10;
   return `${Number.isInteger(k) ? k : k.toFixed(1)}k+`;
 }

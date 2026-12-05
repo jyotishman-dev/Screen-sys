@@ -35,19 +35,33 @@ const MIME_TYPE_CANDIDATES = [
   "video/webm",
 ];
 
+// Without an explicit bitrate Chrome's MediaRecorder defaults to ~2.5 Mbps,
+// which smears small text in a 1080p screen recording. 8 Mbps is roughly
+// what OBS's "High Quality" preset uses for 1080p30 — sharp text, and still
+// only ~60 MB a minute.
+const VIDEO_BITS_PER_SECOND = 8_000_000;
+const AUDIO_BITS_PER_SECOND = 128_000;
+
 function pickSupportedMimeType(): string | undefined {
   return MIME_TYPE_CANDIDATES.find((type) => MediaRecorder.isTypeSupported(type));
 }
 
 export function createRecorder(canvas: HTMLCanvasElement, micStream: MediaStream | null): RecorderHandle {
   const outputStream = canvas.captureStream(30);
+  // Hint that this is mostly screen content: encoders that honour it keep
+  // resolution (sharp text) over frame rate when they have to compromise.
+  outputStream.getVideoTracks().forEach((track) => (track.contentHint = "detail"));
   micStream?.getAudioTracks().forEach((track) => outputStream.addTrack(track));
 
   const mimeType = pickSupportedMimeType();
   const fileExtension: "mp4" | "webm" = mimeType?.startsWith("video/mp4") ? "mp4" : "webm";
   const blobType = mimeType?.split(";")[0] ?? "video/webm";
 
-  const mediaRecorder = new MediaRecorder(outputStream, mimeType ? { mimeType } : undefined);
+  const mediaRecorder = new MediaRecorder(outputStream, {
+    ...(mimeType ? { mimeType } : {}),
+    videoBitsPerSecond: VIDEO_BITS_PER_SECOND,
+    audioBitsPerSecond: AUDIO_BITS_PER_SECOND,
+  });
   const chunkStore = createChunkStore();
 
   mediaRecorder.ondataavailable = (event) => {

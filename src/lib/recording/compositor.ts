@@ -63,6 +63,8 @@ export interface ScreenCrop {
 const NO_CROP: ScreenCrop = { top: 0, bottom: 0, left: 0, right: 0 };
 
 const TARGET_FPS = 30;
+// How long the face cam takes to fade from blurred to sharp when it turns on.
+const WEBCAM_WARMUP_MS = 1500;
 
 // Proportion of the canvas's own width, so the corners scale correctly
 // regardless of the exact canvas size.
@@ -107,6 +109,9 @@ export class Compositor {
   private blurScratch: HTMLCanvasElement | null = null;
   private screenVideo: HTMLVideoElement | null = null;
   private webcamVideo: HTMLVideoElement | null = null;
+  // When the face cam's first frame was drawn (performance.now()), for the
+  // warm-up fade below; null until then.
+  private webcamShownAt: number | null = null;
   private screenCrop: ScreenCrop = NO_CROP;
   private faceFrame: FaceFrame = DEFAULT_FACE_FRAME;
 
@@ -156,6 +161,7 @@ export class Compositor {
 
   setWebcamVideo(video: HTMLVideoElement | null) {
     this.webcamVideo = video;
+    this.webcamShownAt = null;
   }
 
   /** Width/height/corner-rounding/position of the face-cam overlay — see
@@ -347,9 +353,20 @@ export class Compositor {
     ctx.fill();
     ctx.restore();
 
+    // Warm-up: a webcam's auto-exposure and white balance take a second or
+    // two to settle after it turns on (that's the early flicker OBS shows
+    // too), so the face cam starts blurred and sharpens as it settles.
+    const now = performance.now();
+    this.webcamShownAt ??= now;
+    const warmup = Math.min(1, (now - this.webcamShownAt) / WEBCAM_WARMUP_MS);
+
     ctx.save();
     faceFramePath(ctx, rect, radius);
     ctx.clip();
+    if (warmup < 1) {
+      const eased = 1 - (1 - warmup) ** 2;
+      ctx.filter = `blur(${(Math.min(rect.w, rect.h) * 0.06 * (1 - eased)).toFixed(1)}px)`;
+    }
     drawCover(ctx, this.webcamVideo, rect.x, rect.y, rect.w, rect.h);
     ctx.restore();
 

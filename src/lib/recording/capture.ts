@@ -19,7 +19,44 @@ export interface DeviceStreams {
   micStream: MediaStream | null;
 }
 
-const VIDEO_CONSTRAINTS: MediaTrackConstraints = { width: { ideal: 1280 }, height: { ideal: 720 } };
+// Anti-flicker. Indoor lights pulse at twice the mains frequency (100 Hz
+// on 50 Hz power, 120 Hz on 60 Hz). If the camera's exposure isn't a whole
+// number of those pulses, each frame catches a different brightness and
+// the picture flickers or bands. Browsers can't set a webcam's power-line
+// frequency (OBS can, through the driver), so the next best thing is a
+// frame rate that divides evenly: 25 fps (40 ms frames) on 50 Hz power,
+// 30 fps on 60 Hz. `resizeMode: "none"` asks for a mode the camera really
+// produces — otherwise Chrome may just drop every sixth frame from a
+// 30 fps stream, which leaves the exposure (and the flicker) unchanged.
+// If the camera has no native 25 fps mode, it simply stays on 30.
+//
+// Mains frequency is guessed from the time zone: most of the Americas,
+// South Korea, Taiwan, the Philippines and Saudi Arabia are 60 Hz; nearly
+// everywhere else is 50 Hz.
+const SIXTY_HZ_ZONE = /^(America\/(?!Argentina|Santiago|Montevideo|Asuncion|La_Paz|Punta_Arenas)|US\/|Canada\/|Pacific\/Honolulu|Asia\/(Seoul|Taipei|Manila|Riyadh))/;
+
+function preferredCameraFrameRate(): number {
+  try {
+    const zone = Intl.DateTimeFormat().resolvedOptions().timeZone ?? "";
+    return SIXTY_HZ_ZONE.test(zone) ? 30 : 25;
+  } catch {
+    return 30;
+  }
+}
+
+function videoConstraints(): MediaTrackConstraints {
+  return {
+    width: { ideal: 1280 },
+    height: { ideal: 720 },
+    frameRate: { ideal: preferredCameraFrameRate() },
+    resizeMode: "none",
+  } as MediaTrackConstraints;
+}
+
+function markAsMotion(stream: MediaStream | null) {
+  stream?.getVideoTracks().forEach((track) => (track.contentHint = "motion"));
+  return stream;
+}
 
 export function devicesSupported(): boolean {
   return typeof navigator !== "undefined" && typeof navigator.mediaDevices?.getUserMedia === "function";
@@ -38,14 +75,17 @@ export function devicesSupported(): boolean {
 export async function getCameraAndMic(): Promise<DeviceStreams> {
   if (!devicesSupported()) return { webcamStream: null, micStream: null };
   try {
-    const combined = await navigator.mediaDevices.getUserMedia({ video: VIDEO_CONSTRAINTS, audio: true });
+    const combined = await navigator.mediaDevices.getUserMedia({ video: videoConstraints(), audio: true });
     return {
-      webcamStream: new MediaStream(combined.getVideoTracks()),
+      webcamStream: markAsMotion(new MediaStream(combined.getVideoTracks())),
       micStream: new MediaStream(combined.getAudioTracks()),
     };
   } catch {
     const [webcamStream, micStream] = await Promise.all([
-      navigator.mediaDevices.getUserMedia({ video: VIDEO_CONSTRAINTS }).catch(() => null),
+      navigator.mediaDevices
+        .getUserMedia({ video: videoConstraints() })
+        .then(markAsMotion)
+        .catch(() => null),
       navigator.mediaDevices.getUserMedia({ audio: true }).catch(() => null),
     ]);
     return { webcamStream, micStream };
@@ -70,10 +110,13 @@ export async function startScreenShare(): Promise<MediaStream> {
   // share picker to "Entire Screen" instead of a tab/window — it reduces
   // (doesn't guarantee against) users accidentally sharing the very tab
   // that's recording, which causes an infinite hall-of-mirrors effect.
-  return navigator.mediaDevices.getDisplayMedia({
+  const stream = await navigator.mediaDevices.getDisplayMedia({
     video: { frameRate: 30, displaySurface: "monitor" },
     audio: false,
   });
+  // Screens are mostly text: keep resolution over frame rate under load.
+  stream.getVideoTracks().forEach((track) => (track.contentHint = "detail"));
+  return stream;
 }
 
 export function stopStream(stream: MediaStream | null | undefined) {
