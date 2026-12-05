@@ -6,7 +6,7 @@ export const dynamic = "force-dynamic";
 /**
  * GET /api/v1/stats
  *
- * Public social-proof counter for the header badge. For now "recordings"
+ * Public counter for the header badge: the exact total from the DB.
  * counts both logged recordings and trial attempts (the older /try flow),
  * so history from before recordings were logged still counts. Only the
  * total leaves the server — no per-device data.
