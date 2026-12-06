@@ -6,9 +6,12 @@ import { useEffect, useRef } from "react";
 // picking you up before you hit record. Reads the stream through a Web
 // Audio AnalyserNode and writes straight to the bars' style on every
 // animation frame — deliberately no React state, which would re-render
-// the whole page ~60 times a second.
+// the whole page ~60 times a second. And only ~15 updates a second rather
+// than every display refresh: plenty for a level meter, and it leaves the
+// main thread free (on browsers where the recording is drawn there).
 
 const BARS = 5;
+const UPDATE_INTERVAL_MS = 1000 / 15;
 
 export function MicLevelMeter({ stream, active }: { stream: MediaStream | null; active: boolean }) {
   const barsRef = useRef<(HTMLSpanElement | null)[]>([]);
@@ -31,8 +34,12 @@ export function MicLevelMeter({ stream, active }: { stream: MediaStream | null; 
     const data = new Uint8Array(analyser.fftSize);
     let frame = 0;
     let smoothed = 0;
+    let lastUpdate = 0;
 
-    const tick = () => {
+    const tick = (time: number) => {
+      frame = requestAnimationFrame(tick);
+      if (time - lastUpdate < UPDATE_INTERVAL_MS) return;
+      lastUpdate = time;
       analyser.getByteTimeDomainData(data);
       let sum = 0;
       for (const v of data) {
@@ -41,14 +48,13 @@ export function MicLevelMeter({ stream, active }: { stream: MediaStream | null; 
       }
       const rms = Math.sqrt(sum / data.length);
       // Speech RMS is small; boost and ease so the meter reads naturally.
-      smoothed = Math.max(Math.min(1, rms * 4.5), smoothed * 0.85);
+      smoothed = Math.max(Math.min(1, rms * 4.5), smoothed * 0.7);
       bars.forEach((bar, i) => {
         if (!bar) return;
         const threshold = i / BARS;
         const level = Math.min(1, Math.max(0.15, (smoothed - threshold) * BARS + 0.15));
         bar.style.transform = `scaleY(${level})`;
       });
-      frame = requestAnimationFrame(tick);
     };
     frame = requestAnimationFrame(tick);
 
@@ -68,7 +74,7 @@ export function MicLevelMeter({ stream, active }: { stream: MediaStream | null; 
           ref={(el) => {
             barsRef.current[i] = el;
           }}
-          className={`block w-1 origin-bottom rounded-full transition-transform duration-75 ${active ? "bg-emerald-500" : "bg-muted-foreground/40"}`}
+          className={`block w-1 origin-bottom rounded-full transition-transform duration-100 ${active ? "bg-emerald-500" : "bg-muted-foreground/40"}`}
           style={{ height: `${50 + i * 12.5}%`, transform: "scaleY(0.15)" }}
         />
       ))}

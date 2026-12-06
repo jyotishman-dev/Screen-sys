@@ -114,12 +114,23 @@ const FALLBACK_BACKGROUND: Background = { type: "gradient", colors: ["#1e1e2e", 
  * exactly. `image` is the decoded picture for an image background;
  * `blurPx` applies to images only. (The blurred-screen background is
  * drawn per frame by the compositor itself, not here.) */
+/** A 2D context on either a page canvas or an OffscreenCanvas (worker). */
+export type Ctx2D = CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
+
+/** A decoded background picture: an <img> on the page, or an ImageBitmap
+ * once handed to the compositor worker. */
+export type BackgroundImage = HTMLImageElement | ImageBitmap;
+
+function imageSize(image: BackgroundImage): { w: number; h: number } {
+  return "naturalWidth" in image ? { w: image.naturalWidth, h: image.naturalHeight } : { w: image.width, h: image.height };
+}
+
 export function paintBackground(
-  ctx: CanvasRenderingContext2D,
+  ctx: Ctx2D,
   bg: Background,
   width: number,
   height: number,
-  image: HTMLImageElement | null = null,
+  image: BackgroundImage | null = null,
   blurPx = 0
 ) {
   if (bg.type === "none") {
@@ -139,7 +150,8 @@ export function paintBackground(
     // Inflate past the edges while blurred, so the blur's transparent
     // fringe falls off-canvas instead of showing as a dark border.
     const pad = blurPx * 2;
-    drawImageCover(ctx, image, image.naturalWidth, image.naturalHeight, -pad, -pad, width + pad * 2, height + pad * 2);
+    const { w, h } = imageSize(image);
+    drawImageCover(ctx, image, w, h, -pad, -pad, width + pad * 2, height + pad * 2);
     ctx.restore();
     return;
   }
@@ -167,7 +179,7 @@ export function paintBackground(
 /** Like CSS `background-size: cover`: draws a `sw`×`sh` source so it
  * fills the target rect, cropping the overflow (caller clips if needed). */
 export function drawImageCover(
-  ctx: CanvasRenderingContext2D,
+  ctx: Ctx2D,
   source: CanvasImageSource,
   sw: number,
   sh: number,

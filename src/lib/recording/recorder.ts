@@ -1,23 +1,25 @@
-// Wraps the canvas's live stream (see compositor.ts) + an optional mic
-// audio track into a MediaRecorder. v1 only mixes in mic audio, not
-// system/tab audio — MediaRecorder's handling of multiple simultaneous
-// audio tracks is inconsistent across browsers, so keeping it to a single
-// audio source avoids that entirely. Proper mixing (Web Audio API +
-// MediaStreamDestination) is a reasonable later improvement.
+// The fallback recorder, for browsers without the worker path (see
+// compositor.ts): MediaRecorder on the canvas's live stream plus the mic.
+// Only mic audio is mixed in, not system/tab audio — MediaRecorder's
+// handling of multiple audio tracks is inconsistent across browsers.
 //
-// Prefers MP4 output where the browser actually supports encoding it
-// (MediaRecorder producing H.264/AAC directly), falling back to WebM
-// where it doesn't — feature-detected via MediaRecorder.isTypeSupported,
-// never assumed.
+// The canvas stream is created with captureStream(0), i.e. no capture
+// clock of its own: the compositor pushes a frame (requestFrame) right
+// after it finishes drawing one. Each recorded frame is therefore exactly
+// one finished draw, stamped when it was drawn — instead of the browser
+// sampling the canvas at 30 fps on its own schedule, which could grab the
+// same frame twice or miss one whenever the two clocks drifted.
 //
-// Chunks are buffered via chunk-store.ts (IndexedDB) rather than a plain
-// array, so recording a long session doesn't grow the tab's memory usage
-// for its whole duration — only reassembling the final Blob on stop does.
+// Prefers MP4 (H.264/AAC) where MediaRecorder can encode it, else WebM —
+// feature-detected via isTypeSupported, never assumed. Chunks are buffered
+// in IndexedDB (chunk-store.ts), so a long recording doesn't grow the
+// tab's memory for its whole duration.
 
 import { createChunkStore } from "@/lib/recording/chunk-store";
+import { AUDIO_BITS_PER_SECOND, VIDEO_BITS_PER_SECOND } from "@/lib/recording/quality";
 
+/** A recording in progress — it's already running once you have one. */
 export interface RecorderHandle {
-  start: () => void;
   pause: () => void;
   resume: () => void;
   /** Stops recording and resolves with the finished video blob. */
@@ -35,22 +37,21 @@ const MIME_TYPE_CANDIDATES = [
   "video/webm",
 ];
 
-// Without an explicit bitrate Chrome's MediaRecorder defaults to ~2.5 Mbps,
-// which smears small text in a 1080p screen recording. 8 Mbps is roughly
-// what OBS's "High Quality" preset uses for 1080p30 — sharp text, and still
-// only ~60 MB a minute.
-const VIDEO_BITS_PER_SECOND = 8_000_000;
-const AUDIO_BITS_PER_SECOND = 128_000;
-
 function pickSupportedMimeType(): string | undefined {
   return MIME_TYPE_CANDIDATES.find((type) => MediaRecorder.isTypeSupported(type));
 }
 
-export function createRecorder(canvas: HTMLCanvasElement, micStream: MediaStream | null): RecorderHandle {
-  const outputStream = canvas.captureStream(30);
+/** Starts recording `canvas` (+ mic). Call the returned `pushFrame` after
+ * every draw — that's what puts frames into the recording. */
+export function startMediaRecorder(
+  canvas: HTMLCanvasElement,
+  micStream: MediaStream | null
+): { handle: RecorderHandle; pushFrame: () => void } {
+  const outputStream = canvas.captureStream(0);
+  const videoTrack = outputStream.getVideoTracks()[0] as CanvasCaptureMediaStreamTrack | undefined;
   // Hint that this is mostly screen content: encoders that honour it keep
   // resolution (sharp text) over frame rate when they have to compromise.
-  outputStream.getVideoTracks().forEach((track) => (track.contentHint = "detail"));
+  if (videoTrack) videoTrack.contentHint = "detail";
   micStream?.getAudioTracks().forEach((track) => outputStream.addTrack(track));
 
   const mimeType = pickSupportedMimeType();
@@ -65,7 +66,7 @@ export function createRecorder(canvas: HTMLCanvasElement, micStream: MediaStream
   const chunkStore = createChunkStore();
 
   mediaRecorder.ondataavailable = (event) => {
-    if (event.data.size > 0) chunkStore.add(event.data);
+    if (event.data.size > 0) void chunkStore.add(event.data);
   };
 
   async function assembleAndClear(): Promise<Blob> {
@@ -80,19 +81,25 @@ export function createRecorder(canvas: HTMLCanvasElement, micStream: MediaStream
     void assembleAndClear().then((blob) => resolveStop?.(blob));
   };
 
+  mediaRecorder.start(250); // flush a chunk every 250ms
+
   return {
-    fileExtension,
-    start: () => mediaRecorder.start(250), // flush a chunk every 250ms
-    pause: () => mediaRecorder.pause(),
-    resume: () => mediaRecorder.resume(),
-    stop: () =>
-      new Promise<Blob>((resolve) => {
-        if (mediaRecorder.state === "inactive") {
-          void assembleAndClear().then(resolve);
-          return;
-        }
-        resolveStop = resolve;
-        mediaRecorder.stop();
-      }),
+    pushFrame: () => {
+      if (mediaRecorder.state === "recording") videoTrack?.requestFrame();
+    },
+    handle: {
+      fileExtension,
+      pause: () => mediaRecorder.pause(),
+      resume: () => mediaRecorder.resume(),
+      stop: () =>
+        new Promise<Blob>((resolve) => {
+          if (mediaRecorder.state === "inactive") {
+            void assembleAndClear().then(resolve);
+            return;
+          }
+          resolveStop = resolve;
+          mediaRecorder.stop();
+        }),
+    },
   };
 }

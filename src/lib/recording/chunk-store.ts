@@ -31,27 +31,33 @@ function runInTransaction(db: IDBDatabase, mode: IDBTransactionMode, run: (store
   });
 }
 
-export interface ChunkStore {
-  add: (chunk: Blob) => void;
+// Works on the page and inside a worker (IndexedDB exists in both), and
+// stores any structured-cloneable value — Blobs from MediaRecorder, or
+// { position, data } writes from the WebCodecs muxer (see encoding.ts).
+export interface ChunkStore<T = Blob> {
+  /** Queues a write; the returned promise settles once it's stored, for
+   * callers that want backpressure. */
+  add: (chunk: T) => Promise<void>;
   /** Waits for every queued write, then returns the chunks in write order. */
-  readAllInOrder: () => Promise<Blob[]>;
+  readAllInOrder: () => Promise<T[]>;
   /** Waits for every queued write, then empties the store. */
   clear: () => Promise<void>;
 }
 
-export function createChunkStore(): ChunkStore {
+export function createChunkStore<T = Blob>(): ChunkStore<T> {
   const dbPromise = openDb();
   let queue: Promise<void> = dbPromise.then((db) => runInTransaction(db, "readwrite", (store) => store.clear()));
 
-  function add(chunk: Blob) {
+  function add(chunk: T): Promise<void> {
     queue = queue.then(() => dbPromise.then((db) => runInTransaction(db, "readwrite", (store) => store.add(chunk))));
+    return queue;
   }
 
-  async function readAllInOrder(): Promise<Blob[]> {
+  async function readAllInOrder(): Promise<T[]> {
     await queue;
     const db = await dbPromise;
     return new Promise((resolve, reject) => {
-      const results: Blob[] = [];
+      const results: T[] = [];
       const tx = db.transaction(STORE_NAME, "readonly");
       const cursorRequest = tx.objectStore(STORE_NAME).openCursor();
       cursorRequest.onsuccess = () => {
@@ -60,7 +66,7 @@ export function createChunkStore(): ChunkStore {
           resolve(results);
           return;
         }
-        results.push(cursor.value as Blob);
+        results.push(cursor.value as T);
         cursor.continue();
       };
       cursorRequest.onerror = () => reject(cursorRequest.error);

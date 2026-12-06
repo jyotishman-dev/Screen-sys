@@ -110,13 +110,32 @@ export async function startScreenShare(): Promise<MediaStream> {
   // share picker to "Entire Screen" instead of a tab/window — it reduces
   // (doesn't guarantee against) users accidentally sharing the very tab
   // that's recording, which causes an infinite hall-of-mirrors effect.
+  // Capped at 1080p30: the recording is 1920×1080, so anything bigger is
+  // wasted work. Without a cap a high-DPI laptop (2560×1600, 2880×1800…)
+  // shares at its full native resolution — 2–4× the pixels to copy and
+  // shrink on every single frame, which was the biggest source of
+  // stutter on slower machines. `max` scales the capture down at the
+  // source, keeping its aspect ratio.
   const stream = await navigator.mediaDevices.getDisplayMedia({
-    video: { frameRate: 30, displaySurface: "monitor" },
+    video: {
+      width: { ideal: 1920, max: 1920 },
+      height: { ideal: 1080, max: 1080 },
+      frameRate: { ideal: 30, max: 30 },
+      displaySurface: "monitor",
+    },
     audio: false,
   });
   // Screens are mostly text: keep resolution over frame rate under load.
   stream.getVideoTracks().forEach((track) => (track.contentHint = "detail"));
   return stream;
+}
+
+/** The camera's actual frame rate (what the compositor should tick at, so
+ * each camera frame is drawn exactly once), or `fallback` without one. */
+export function streamFrameRate(stream: MediaStream | null, fallback = 30): number {
+  const fps = stream?.getVideoTracks()[0]?.getSettings().frameRate;
+  if (!fps || !Number.isFinite(fps)) return fallback;
+  return Math.min(60, Math.max(15, Math.round(fps)));
 }
 
 export function stopStream(stream: MediaStream | null | undefined) {

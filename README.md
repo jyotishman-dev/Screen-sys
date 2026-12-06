@@ -9,7 +9,8 @@ needed. (Repo/package names still say `screen-recorder` internally.)
 A single **Next.js 16** app (App Router), run with **Bun**:
 
 - **Frontend + recording engine:** screen/webcam capture, canvas compositing
-  and `MediaRecorder`, all client-side.
+  and encoding, all client-side — WebCodecs + `mediabunny` (MP4) in a worker
+  on Chromium, `MediaRecorder` elsewhere.
 - **API:** Next.js route handlers under `src/app/api`.
 - **Database:** PostgreSQL via **Prisma 7** (`prisma/`).
 
@@ -38,8 +39,9 @@ src/
     db.ts              Prisma client (node-postgres adapter)
     validation.ts      zod request schemas
     api.ts             client-side fetch wrapper
-    recording/         capture, compositor, recorder, backgrounds (presets, all
-                       client-side), face frame, use-screen-recording hook
+    recording/         capture, compositor (+ worker), scene renderer, encoding
+                       (WebCodecs) / recorder (MediaRecorder fallback),
+                       backgrounds, face frame, use-screen-recording hook
   generated/prisma/    generated Prisma client (gitignored)
 ```
 
@@ -67,8 +69,16 @@ doesn't read the connection string from `schema.prisma`:
 
 ## Notes
 
-- The compositor's draw loop uses a worker-driven `setInterval`, not
-  `requestAnimationFrame`. Browsers pause rAF when the recorder tab is in
-  the background, which used to freeze the video.
+- On Chromium (Chrome, Edge) the canvas is handed to a worker
+  (`compositor.worker.ts`): drawing and WebCodecs encoding (hardware H.264
+  when available) run off the main thread, so page activity can't make the
+  recording stutter. Firefox/Safari fall back to drawing on the page and
+  `MediaRecorder`. Force the fallback with
+  `localStorage["screensy:engine"] = "main"`.
+- Both paths tick from a worker timer, not `requestAnimationFrame`, which
+  browsers pause when the recorder tab is in the background.
+- Recording speed depends heavily on Chrome's GPU acceleration. With it off
+  (`chrome://settings/system` → "Use graphics acceleration"), every camera
+  frame is converted and every video frame encoded on the CPU.
 - Share a different window or the whole screen, not this tab. Sharing the
   recorder tab causes an infinite mirror effect.

@@ -29,8 +29,20 @@ import {
   saveBackgroundBlur,
   type Background,
 } from "@/lib/recording/background";
-import { devicesSupported, getCameraAndMic, startScreenShare, stopStream } from "@/lib/recording/capture";
-import { Compositor, type ScreenCrop } from "@/lib/recording/compositor";
+import {
+  devicesSupported,
+  getCameraAndMic,
+  startScreenShare,
+  stopStream,
+  streamFrameRate,
+} from "@/lib/recording/capture";
+import {
+  acquireCompositor,
+  releaseCompositor,
+  type RecorderHandle,
+  type SceneCompositor,
+  type ScreenCrop,
+} from "@/lib/recording/compositor";
 import {
   clampFaceFramePosition,
   DEFAULT_FACE_FRAME,
@@ -50,7 +62,6 @@ import {
   type LayoutPreset,
   type ScreenPlacement,
 } from "@/lib/recording/layouts";
-import { createRecorder, type RecorderHandle } from "@/lib/recording/recorder";
 
 // Internal render resolution for the composited canvas — fixed regardless
 // of the actual screen resolution being shared (see compositor.ts). 16:9
@@ -138,7 +149,7 @@ export function useScreenRecording(options: UseScreenRecordingOptions = {}) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const screenVideoRef = useRef<HTMLVideoElement>(null);
   const webcamVideoRef = useRef<HTMLVideoElement>(null);
-  const compositorRef = useRef<Compositor | null>(null);
+  const compositorRef = useRef<SceneCompositor | null>(null);
   const recorderRef = useRef<RecorderHandle | null>(null);
   const screenStreamRef = useRef<MediaStream | null>(null);
   const webcamStreamRef = useRef<MediaStream | null>(null);
@@ -188,32 +199,45 @@ export function useScreenRecording(options: UseScreenRecordingOptions = {}) {
   // mounted. Declared before the effects that push settings into it so
   // those land on first render too.
   useEffect(() => {
-    if (!canvasRef.current || compositorRef.current) return;
-    const compositor = new Compositor(canvasRef.current, { width: CANVAS_WIDTH, height: CANVAS_HEIGHT });
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    // The canvas size must be set before acquireCompositor: on the worker
+    // path the canvas is handed off and can't be resized from here after.
+    try {
+      if (canvas.width !== CANVAS_WIDTH) canvas.width = CANVAS_WIDTH;
+      if (canvas.height !== CANVAS_HEIGHT) canvas.height = CANVAS_HEIGHT;
+    } catch {
+      // Already handed to the worker (a StrictMode remount) — sized then.
+    }
+    const compositor = acquireCompositor(canvas);
     compositor.start();
     compositorRef.current = compositor;
+    return () => {
+      releaseCompositor(canvas);
+      compositorRef.current = null;
+    };
   }, []);
 
   // Push each setting into the compositor as it changes, so every control
   // updates the preview live.
   useEffect(() => {
-    compositorRef.current?.setScreenCrop({ top: cropTop, bottom: cropBottom, left: cropLeft, right: cropRight });
+    compositorRef.current?.update({ screenCrop: { top: cropTop, bottom: cropBottom, left: cropLeft, right: cropRight } });
   }, [cropTop, cropBottom, cropLeft, cropRight]);
 
   useEffect(() => {
-    compositorRef.current?.setFaceFrame(faceFrame);
+    compositorRef.current?.update({ faceFrame });
   }, [faceFrame]);
 
   useEffect(() => {
-    compositorRef.current?.setFaceLabel(faceLabel);
+    compositorRef.current?.update({ faceLabel });
   }, [faceLabel]);
 
   useEffect(() => {
-    compositorRef.current?.setScreenPlacement(screenPlacement);
+    compositorRef.current?.update({ screenPlacement });
   }, [screenPlacement]);
 
   useEffect(() => {
-    compositorRef.current?.setBackgroundBlur(backgroundBlur);
+    compositorRef.current?.update({ backgroundBlur });
   }, [backgroundBlur]);
 
   // The background itself, plus — for an uploaded image — loading the
@@ -221,7 +245,7 @@ export function useScreenRecording(options: UseScreenRecordingOptions = {}) {
   // load (the user already picked something else) is ignored.
   useEffect(() => {
     const compositor = compositorRef.current;
-    compositor?.setBackground(background);
+    compositor?.update({ background });
     compositor?.setBackgroundImage(null);
     if (background.type !== "image") return;
     let cancelled = false;
@@ -268,8 +292,6 @@ export function useScreenRecording(options: UseScreenRecordingOptions = {}) {
     void requestDevices();
     return () => {
       mountedRef.current = false;
-      compositorRef.current?.stop();
-      compositorRef.current = null;
       stopStream(screenStreamRef.current);
       stopStream(webcamStreamRef.current);
       stopStream(micStreamRef.current);
@@ -310,8 +332,14 @@ export function useScreenRecording(options: UseScreenRecordingOptions = {}) {
     webcamStream?.getVideoTracks().forEach((t) => (t.enabled = wantCam));
     micStream?.getAudioTracks().forEach((t) => (t.enabled = wantMic));
 
+    const compositor = compositorRef.current;
+    compositor?.setMic(micStream);
+    // Tick at the camera's own rate, so each camera frame is drawn once.
+    compositor?.setFrameRate(streamFrameRate(webcamStream));
     const video = webcamVideoRef.current;
-    if (webcamStream && video) {
+    // Only the main-thread fallback draws from the <video>; the worker
+    // path reads the stream itself, so the element can stay idle.
+    if (webcamStream && video && compositor?.usesVideoElements) {
       video.srcObject = webcamStream;
       try {
         await video.play();
@@ -319,10 +347,8 @@ export function useScreenRecording(options: UseScreenRecordingOptions = {}) {
         // Autoplay of a muted <video> is always allowed; ignore the rare
         // interrupted-play rejection.
       }
-      compositorRef.current?.setWebcamVideo(wantCam ? video : null);
-    } else {
-      compositorRef.current?.setWebcamVideo(null);
     }
+    compositorRef.current?.setWebcam(video, webcamStream, wantCam);
   }
 
   // ── Scene setters (each one persists) ──────────────────────────────
@@ -372,7 +398,7 @@ export function useScreenRecording(options: UseScreenRecordingOptions = {}) {
     webcamStreamRef.current?.getVideoTracks().forEach((t) => (t.enabled = next));
     // Removes (or restores) the overlay itself, not just freezing/blacking
     // it out — an off camera means no frame drawn at all.
-    compositorRef.current?.setWebcamVideo(next && webcamStreamRef.current ? webcamVideoRef.current : null);
+    compositorRef.current?.setWebcam(webcamVideoRef.current, webcamStreamRef.current, next);
     if (next && (stage === "recording" || stage === "paused")) usedWebcamRef.current = true;
     setCamOn(next);
   }
@@ -394,7 +420,7 @@ export function useScreenRecording(options: UseScreenRecordingOptions = {}) {
     stopStream(screenStreamRef.current);
     screenStreamRef.current = null;
     if (screenVideoRef.current) screenVideoRef.current.srcObject = null;
-    compositorRef.current?.setScreenVideo(null);
+    compositorRef.current?.setScreen(null, null);
   }
 
   async function handleShareScreen() {
@@ -405,7 +431,7 @@ export function useScreenRecording(options: UseScreenRecordingOptions = {}) {
       const screenStream = await startScreenShare();
       screenStreamRef.current = screenStream;
 
-      if (screenVideoRef.current) {
+      if (screenVideoRef.current && compositorRef.current?.usesVideoElements) {
         screenVideoRef.current.srcObject = screenStream;
         await screenVideoRef.current.play();
       }
@@ -417,7 +443,7 @@ export function useScreenRecording(options: UseScreenRecordingOptions = {}) {
         else handleCancelLive();
       });
 
-      compositorRef.current?.setScreenVideo(screenVideoRef.current);
+      compositorRef.current?.setScreen(screenVideoRef.current, screenStream);
       compositorRef.current?.start();
       setStage("live");
 
@@ -443,7 +469,8 @@ export function useScreenRecording(options: UseScreenRecordingOptions = {}) {
   }
 
   async function beginRecording() {
-    if (!canvasRef.current) return;
+    const compositor = compositorRef.current;
+    if (!compositor) return;
 
     if (onBeforeRecordingStart) {
       const allowed = await onBeforeRecordingStart();
@@ -455,9 +482,15 @@ export function useScreenRecording(options: UseScreenRecordingOptions = {}) {
       }
     }
 
-    const recorder = createRecorder(canvasRef.current, micStreamRef.current);
+    let recorder: RecorderHandle;
+    try {
+      recorder = await compositor.startRecording();
+    } catch (err) {
+      setError(err instanceof Error ? `Couldn't start recording: ${err.message}` : "Couldn't start recording");
+      setStage("live");
+      return;
+    }
     setFileExtension(recorder.fileExtension);
-    recorder.start();
     recorderRef.current = recorder;
     recordStartRef.current = Date.now();
     pausedMsRef.current = 0;
@@ -529,7 +562,12 @@ export function useScreenRecording(options: UseScreenRecordingOptions = {}) {
     setFinalDurationSeconds(durationSeconds);
     const fileExt = recorderRef.current?.fileExtension ?? "webm";
 
-    const blob = recorderRef.current ? await recorderRef.current.stop() : null;
+    let blob: Blob | null = null;
+    try {
+      blob = recorderRef.current ? await recorderRef.current.stop() : null;
+    } catch (err) {
+      setError(err instanceof Error ? `The recording couldn't be saved: ${err.message}` : "The recording couldn't be saved");
+    }
     recorderRef.current = null;
 
     // Only now that the recorder has flushed — releasing the screen any
