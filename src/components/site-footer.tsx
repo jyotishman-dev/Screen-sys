@@ -68,16 +68,7 @@ export function SiteFooter() {
 
         <div className="mt-8 flex flex-col gap-2 border-t border-border pt-6 text-xs text-muted-foreground sm:flex-row sm:items-center sm:justify-between">
           <p>
-            © {new Date().getFullYear()} {PRODUCT_NAME}. Built by{" "}
-            <a
-              href="https://amitesh.work"
-              target="_blank"
-              rel="noopener noreferrer"
-              className="font-medium text-foreground underline underline-offset-2 hover:text-primary"
-            >
-              Amitesh
-            </a>
-            .
+            © {new Date().getFullYear()} {PRODUCT_NAME}.
           </p>
           <p className="italic">Free, forever — no cap.</p>
         </div>

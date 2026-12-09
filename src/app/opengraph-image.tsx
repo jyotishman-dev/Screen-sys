@@ -320,23 +320,6 @@ export default async function Image() {
             <Check>One-click layouts &amp; backgrounds</Check>
             <Check>Free · no sign-up · nothing uploaded</Check>
           </div>
-
-          <div
-            style={{
-              display: "flex",
-              alignSelf: "flex-start",
-              marginTop: 34,
-              padding: "12px 26px",
-              borderRadius: 999,
-              background: PINK,
-              color: "#ffffff",
-              fontSize: 22,
-              fontWeight: 700,
-              boxShadow: "0 10px 24px rgba(219,39,119,0.35)",
-            }}
-          >
-            screensy.amitesh.work
-          </div>
         </div>
       </div>
     ),

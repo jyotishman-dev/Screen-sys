@@ -14,7 +14,7 @@ const geistMono = Geist_Mono({
   subsets: ["latin"],
 });
 
-const SITE_URL = "https://screensy.amitesh.work";
+const SITE_URL = "http://localhost:3000";
 const DESCRIPTION =
   "Screen recording with face cam, wallpapers, and templates — composited right in your browser, nothing ever uploaded.";
 
@@ -45,17 +45,6 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
     <html lang="en" className={`${outfit.variable} ${geistMono.variable} h-full antialiased`}>
       <body className="flex min-h-full flex-col bg-background text-foreground">
         {children}
-
-        <footer className="flex justify-center py-6">
-          <a
-            href="https://amitesh.work"
-            target="_blank"
-            rel="noopener noreferrer"
-            className="text-sm text-muted-foreground transition-colors hover:text-foreground"
-          >
-            built with 💖 by Amitesh
-          </a>
-        </footer>
       </body>
     </html>
   );
